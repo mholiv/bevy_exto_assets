@@ -5,6 +5,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use toml_edit::{Document, Item, Table, TableLike};
@@ -19,6 +20,14 @@ const SECTION_NAME: &str = "bevy_exto_assets";
 
 /// Default environment variable name holding the `localfs` cache directory path.
 pub const DEFAULT_LOCALFS_CACHE_DIR_ENV: &str = "EXTO_CACHE_DIR";
+/// Default maximum number of retry attempts for AWS S3 cache requests.
+pub const DEFAULT_AWS_MAX_RETRIES: usize = 2;
+/// Default total retry time budget for AWS S3 cache requests.
+pub const DEFAULT_AWS_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default TCP/TLS connect timeout for AWS S3 cache requests.
+pub const DEFAULT_AWS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default per-read timeout for AWS S3 cache requests.
+pub const DEFAULT_AWS_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Build cache configuration parsed from `[package.metadata.bevy_exto_assets.cache]`
 /// (or `[workspace.metadata.bevy_exto_assets.cache]`).
@@ -38,15 +47,16 @@ pub enum CacheBackendConfig {
         /// Environment variable name holding the cache directory path.
         dir_env: String,
     },
-    /// AWS S3 (or S3-compatible) store configured via environment variables.
-    Aws(AwsCacheEnvConfig),
+    /// AWS S3 (or S3-compatible) store configured via environment variables and client settings.
+    Aws(AwsCacheConfig),
 }
 
-/// Optional custom environment variable names for AWS S3 cache configuration.
+/// AWS S3 cache environment variable mapping and HTTP/retry settings.
 ///
-/// Any `None` field uses the standard AWS / `object_store` default environment variable names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AwsCacheEnvConfig {
+/// Any `None` env var field uses the standard AWS / `object_store` default environment variable
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwsCacheConfig {
     /// Custom env var for S3 bucket name.
     pub bucket: Option<String>,
     /// Custom env var for AWS region.
@@ -61,6 +71,32 @@ pub struct AwsCacheEnvConfig {
     pub endpoint: Option<String>,
     /// Custom env var for allowing plain HTTP endpoints.
     pub allow_http: Option<String>,
+    /// Maximum retry attempts per S3 request (`0` disables retries).
+    pub max_retries: usize,
+    /// Total retry time budget per S3 request.
+    pub retry_timeout: Duration,
+    /// TCP/TLS connect timeout per S3 request.
+    pub connect_timeout: Duration,
+    /// Per-read timeout for S3 response headers and streamed chunks.
+    pub read_timeout: Duration,
+}
+
+impl Default for AwsCacheConfig {
+    fn default() -> Self {
+        Self {
+            bucket: None,
+            region: None,
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            endpoint: None,
+            allow_http: None,
+            max_retries: DEFAULT_AWS_MAX_RETRIES,
+            retry_timeout: DEFAULT_AWS_RETRY_TIMEOUT,
+            connect_timeout: DEFAULT_AWS_CONNECT_TIMEOUT,
+            read_timeout: DEFAULT_AWS_READ_TIMEOUT,
+        }
+    }
 }
 
 /// Source from which `build.rs` resolves the 256-bit AES-256-GCM-SIV encryption key.
@@ -432,11 +468,74 @@ fn parse_env_var_name(field: &str, item: &Item) -> io::Result<String> {
     Ok(raw.to_owned())
 }
 
+fn parse_non_negative_usize(field: &str, item: &Item) -> io::Result<usize> {
+    let raw = item.as_integer().ok_or_else(|| {
+        invalid_data(format!(
+            "`{field}` in metadata.bevy_exto_assets must be a non-negative integer"
+        ))
+    })?;
+    usize::try_from(raw).map_err(|_| {
+        invalid_data(format!(
+            "`{field}` in metadata.bevy_exto_assets must be a non-negative integer, got {raw}"
+        ))
+    })
+}
+
+fn parse_positive_secs(field: &str, item: &Item) -> io::Result<Duration> {
+    let raw = item.as_integer().ok_or_else(|| {
+        invalid_data(format!(
+            "`{field}` in metadata.bevy_exto_assets must be a positive integer"
+        ))
+    })?;
+    u64::try_from(raw)
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "`{field}` in metadata.bevy_exto_assets must be a positive integer, got {raw}"
+            ))
+        })
+}
+
+fn parse_aws_cache_field(key: &str, item: &Item, aws: &mut AwsCacheConfig) -> io::Result<bool> {
+    match key {
+        "bucket_env" => aws.bucket = Some(parse_env_var_name("cache.bucket_env", item)?),
+        "region_env" => aws.region = Some(parse_env_var_name("cache.region_env", item)?),
+        "access_key_id_env" => {
+            aws.access_key_id = Some(parse_env_var_name("cache.access_key_id_env", item)?);
+        }
+        "secret_access_key_env" => {
+            aws.secret_access_key = Some(parse_env_var_name("cache.secret_access_key_env", item)?);
+        }
+        "session_token_env" => {
+            aws.session_token = Some(parse_env_var_name("cache.session_token_env", item)?);
+        }
+        "endpoint_env" => aws.endpoint = Some(parse_env_var_name("cache.endpoint_env", item)?),
+        "allow_http_env" => {
+            aws.allow_http = Some(parse_env_var_name("cache.allow_http_env", item)?);
+        }
+        "max_retries" => aws.max_retries = parse_non_negative_usize("cache.max_retries", item)?,
+        "retry_timeout_secs" => {
+            aws.retry_timeout = parse_positive_secs("cache.retry_timeout_secs", item)?;
+        }
+        "connect_timeout_secs" => {
+            aws.connect_timeout = parse_positive_secs("cache.connect_timeout_secs", item)?;
+        }
+        "read_timeout_secs" => {
+            aws.read_timeout = parse_positive_secs("cache.read_timeout_secs", item)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn parse_cache_section(table: &dyn TableLike) -> io::Result<CacheManifestConfig> {
     let mut backend_kind: Option<&str> = None;
     let mut prefix: Option<String> = None;
     let mut dir_env: Option<String> = None;
-    let mut aws = AwsCacheEnvConfig::default();
+    let mut aws = AwsCacheConfig::default();
+    let mut has_aws_option = false;
 
     for (key, item) in table.iter() {
         match key {
@@ -462,24 +561,7 @@ fn parse_cache_section(table: &dyn TableLike) -> io::Result<CacheManifestConfig>
                 prefix = normalize_cache_prefix(raw)?;
             }
             "dir_env" => dir_env = Some(parse_env_var_name("cache.dir_env", item)?),
-            "bucket_env" => aws.bucket = Some(parse_env_var_name("cache.bucket_env", item)?),
-            "region_env" => aws.region = Some(parse_env_var_name("cache.region_env", item)?),
-            "access_key_id_env" => {
-                aws.access_key_id = Some(parse_env_var_name("cache.access_key_id_env", item)?);
-            }
-            "secret_access_key_env" => {
-                aws.secret_access_key =
-                    Some(parse_env_var_name("cache.secret_access_key_env", item)?);
-            }
-            "session_token_env" => {
-                aws.session_token = Some(parse_env_var_name("cache.session_token_env", item)?);
-            }
-            "endpoint_env" => {
-                aws.endpoint = Some(parse_env_var_name("cache.endpoint_env", item)?);
-            }
-            "allow_http_env" => {
-                aws.allow_http = Some(parse_env_var_name("cache.allow_http_env", item)?);
-            }
+            other if parse_aws_cache_field(other, item, &mut aws)? => has_aws_option = true,
             other => {
                 return Err(invalid_data(format!(
                     "unknown key {other:?} in metadata.bevy_exto_assets.cache"
@@ -488,12 +570,11 @@ fn parse_cache_section(table: &dyn TableLike) -> io::Result<CacheManifestConfig>
         }
     }
 
-    let has_aws_env = aws != AwsCacheEnvConfig::default();
     let backend = match backend_kind {
         Some("localfs") => {
-            if has_aws_env {
+            if has_aws_option {
                 return Err(invalid_data(
-                    "AWS cache env keys in metadata.bevy_exto_assets.cache are only valid when `backend` is \"aws\"",
+                    "AWS cache keys in metadata.bevy_exto_assets.cache are only valid when `backend` is \"aws\"",
                 ));
             }
             CacheBackendConfig::LocalFs {
@@ -958,17 +1039,18 @@ mod tests {
             [package.metadata.bevy_exto_assets.cache]
             backend = "gcs"
             "#,
-            // Cross-backend env keys rejected
-            r#"
-            [package.metadata.bevy_exto_assets.cache]
-            backend = "localfs"
-            bucket_env = "MY_BUCKET"
-            "#,
-            r#"
-            [package.metadata.bevy_exto_assets.cache]
-            backend = "aws"
-            dir_env = "MY_CACHE_DIR"
-            "#,
+            // Cross-backend keys rejected (including AWS defaults under localfs)
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"localfs\"\nbucket_env = \"MY_BUCKET\"",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"localfs\"\nmax_retries = 2",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"localfs\"\nread_timeout_secs = 30",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"aws\"\ndir_env = \"MY_CACHE_DIR\"",
+            // Invalid AWS retry/timeout bounds and types
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"aws\"\nmax_retries = -1",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"aws\"\nmax_retries = \"2\"",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"aws\"\nretry_timeout_secs = 0",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"aws\"\nconnect_timeout_secs = 0",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"aws\"\nread_timeout_secs = -5",
+            "[package.metadata.bevy_exto_assets.cache]\nbackend = \"aws\"\nread_timeout_secs = \"30\"",
             // Unknown cache key
             r#"
             [package.metadata.bevy_exto_assets.cache]
@@ -1061,7 +1143,7 @@ mod tests {
             aws_default.cache,
             Some(CacheManifestConfig {
                 prefix: None,
-                backend: CacheBackendConfig::Aws(AwsCacheEnvConfig::default()),
+                backend: CacheBackendConfig::Aws(AwsCacheConfig::default()),
             })
         );
 
@@ -1077,6 +1159,10 @@ mod tests {
             session_token_env = "GAME_S3_TOKEN"
             endpoint_env = "GAME_S3_ENDPOINT"
             allow_http_env = "GAME_S3_HTTP"
+            max_retries = 0
+            retry_timeout_secs = 45
+            connect_timeout_secs = 10
+            read_timeout_secs = 120
             "#,
         )
         .unwrap();
@@ -1084,7 +1170,7 @@ mod tests {
             aws_custom.cache,
             Some(CacheManifestConfig {
                 prefix: Some(String::from("exto/ci")),
-                backend: CacheBackendConfig::Aws(AwsCacheEnvConfig {
+                backend: CacheBackendConfig::Aws(AwsCacheConfig {
                     bucket: Some(String::from("GAME_S3_BUCKET")),
                     region: Some(String::from("GAME_S3_REGION")),
                     access_key_id: Some(String::from("GAME_S3_KEY")),
@@ -1092,6 +1178,10 @@ mod tests {
                     session_token: Some(String::from("GAME_S3_TOKEN")),
                     endpoint: Some(String::from("GAME_S3_ENDPOINT")),
                     allow_http: Some(String::from("GAME_S3_HTTP")),
+                    max_retries: 0,
+                    retry_timeout: Duration::from_secs(45),
+                    connect_timeout: Duration::from_secs(10),
+                    read_timeout: Duration::from_secs(120),
                 }),
             })
         );

@@ -55,6 +55,12 @@ session_token_env = "AWS_SESSION_TOKEN"
 endpoint_env = "AWS_ENDPOINT_URL_S3"    # falls back to AWS_ENDPOINT_URL, AWS_ENDPOINT if uncustomized
 allow_http_env = "AWS_ALLOW_HTTP"
 
+# AWS HTTP/retry tuning (all optional; shown values are the defaults):
+max_retries = 2           # retry attempts per request (0 disables retries)
+retry_timeout_secs = 15   # total retry budget per request
+connect_timeout_secs = 5  # TCP/TLS connect timeout
+read_timeout_secs = 30    # per-read timeout (total download timeout is disabled)
+
 # For backend = "localfs", use dir_env instead of AWS keys:
 # dir_env = "EXTO_CACHE_DIR"            # relative paths resolve from project root
 ```

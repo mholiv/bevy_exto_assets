@@ -9,14 +9,18 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use graviola::hashing::{Hash, HashContext, Sha256, hmac};
 use object_store::{
-    Error as StoreError, ObjectStore, ObjectStoreExt, PutPayload,
+    ClientOptions, Error as StoreError, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig,
     aws::AmazonS3Builder,
     client::{
         CryptoProvider, DigestAlgorithm, DigestContext, HmacContext, Signer, SigningAlgorithm,
@@ -62,6 +66,10 @@ struct ResolvedAwsConfig {
     session_token: Option<String>,
     endpoint: Option<String>,
     allow_http: bool,
+    max_retries: usize,
+    retry_timeout: Duration,
+    connect_timeout: Duration,
+    read_timeout: Duration,
 }
 
 /// Build-time object-store cache implementing [`PackCache`].
@@ -70,6 +78,7 @@ pub struct ObjectStoreCache {
     runtime: tokio::runtime::Runtime,
     prefix: Option<String>,
     warn_fn: fn(&str),
+    disabled: AtomicBool,
 }
 
 impl ObjectStoreCache {
@@ -91,7 +100,19 @@ impl ObjectStoreCache {
             runtime,
             prefix,
             warn_fn,
+            disabled: AtomicBool::new(false),
         })
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+    }
+
+    fn handle_store_err(&self, err: StoreError) -> io::Error {
+        if should_trip_circuit(&err) && !self.disabled.swap(true, Ordering::Relaxed) {
+            return io::Error::other(format!("{err}; disabling cache for remainder of build"));
+        }
+        store_err(err)
     }
 
     /// Resolves cache settings from `config` using `env_var` for environment variable lookups.
@@ -165,12 +186,16 @@ impl ObjectStoreCache {
             file.read_to_end(&mut buf)?;
             self.runtime
                 .block_on(self.store.put(path, PutPayload::from(buf)))
-                .map_err(store_err)?;
+                .map_err(|err| self.handle_store_err(err))?;
             return Ok(());
         }
 
         self.runtime.block_on(async {
-            let mut upload = self.store.put_multipart(path).await.map_err(store_err)?;
+            let mut upload = self
+                .store
+                .put_multipart(path)
+                .await
+                .map_err(|err| self.handle_store_err(err))?;
             let mut pending_tag = leading_byte;
             let mut chunk = vec![0_u8; chunk_size];
 
@@ -199,14 +224,17 @@ impl ObjectStoreCache {
                 let payload = Bytes::copy_from_slice(chunk.get(..filled).unwrap_or_default());
                 if let Err(err) = upload.put_part(PutPayload::from(payload)).await {
                     let _ = upload.abort().await;
-                    return Err(store_err(err));
+                    return Err(self.handle_store_err(err));
                 }
                 if filled < chunk_size {
                     break;
                 }
             }
 
-            upload.complete().await.map_err(store_err)?;
+            upload
+                .complete()
+                .await
+                .map_err(|err| self.handle_store_err(err))?;
             Ok(())
         })
     }
@@ -214,18 +242,21 @@ impl ObjectStoreCache {
 
 impl PackCache for ObjectStoreCache {
     fn fetch_bucket(&self, digest: &[u8; 32], dest: &mut File) -> io::Result<bool> {
+        if self.is_disabled() {
+            return Ok(false);
+        }
         let path = bucket_object_path(self.prefix.as_deref(), digest);
         self.runtime.block_on(async {
             let result = match self.store.get(&path).await {
                 Ok(result) => result,
                 Err(StoreError::NotFound { .. }) => return Ok(false),
-                Err(err) => return Err(store_err(err)),
+                Err(err) => return Err(self.handle_store_err(err)),
             };
 
             let mut writer = BufWriter::new(dest);
             let mut stream = result.into_stream();
             while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(store_err)?;
+                let bytes = chunk.map_err(|err| self.handle_store_err(err))?;
                 writer.write_all(&bytes)?;
             }
             writer.flush()?;
@@ -234,6 +265,9 @@ impl PackCache for ObjectStoreCache {
     }
 
     fn store_bucket(&self, digest: &[u8; 32], src: &Path) -> io::Result<()> {
+        if self.is_disabled() {
+            return Ok(());
+        }
         let path = bucket_object_path(self.prefix.as_deref(), digest);
         self.upload_file_stream(&path, None, src)
     }
@@ -244,12 +278,15 @@ impl PackCache for ObjectStoreCache {
         asset_hash: &[u8; 32],
         dest: &mut File,
     ) -> io::Result<Option<u64>> {
+        if self.is_disabled() {
+            return Ok(None);
+        }
         let path = asset_object_path(self.prefix.as_deref(), level, asset_hash);
         self.runtime.block_on(async {
             let result = match self.store.get(&path).await {
                 Ok(result) => result,
                 Err(StoreError::NotFound { .. }) => return Ok(None),
-                Err(err) => return Err(store_err(err)),
+                Err(err) => return Err(self.handle_store_err(err)),
             };
 
             let mut writer = BufWriter::new(dest);
@@ -258,7 +295,7 @@ impl PackCache for ObjectStoreCache {
             let mut written = 0_u64;
 
             while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(store_err)?;
+                let bytes = chunk.map_err(|err| self.handle_store_err(err))?;
                 if bytes.is_empty() {
                     continue;
                 }
@@ -329,6 +366,9 @@ impl PackCache for ObjectStoreCache {
         asset_hash: &[u8; 32],
         compressed_src: Option<&Path>,
     ) -> io::Result<()> {
+        if self.is_disabled() {
+            return Ok(());
+        }
         let path = asset_object_path(self.prefix.as_deref(), level, asset_hash);
         compressed_src.map_or_else(
             || {
@@ -338,7 +378,7 @@ impl PackCache for ObjectStoreCache {
                             .put(&path, PutPayload::from_static(&[ASSET_TAG_INCOMPRESSIBLE])),
                     )
                     .map(|_| ())
-                    .map_err(store_err)
+                    .map_err(|err| self.handle_store_err(err))
             },
             |src| self.upload_file_stream(&path, Some(ASSET_TAG_COMPRESSED), src),
         )
@@ -347,6 +387,17 @@ impl PackCache for ObjectStoreCache {
     fn warn(&self, message: &str) {
         (self.warn_fn)(message);
     }
+}
+
+const fn should_trip_circuit(err: &StoreError) -> bool {
+    !matches!(
+        err,
+        StoreError::NotFound { .. }
+            | StoreError::InvalidPath { .. }
+            | StoreError::AlreadyExists { .. }
+            | StoreError::Precondition { .. }
+            | StoreError::NotModified { .. }
+    )
 }
 
 fn build_store(resolved: &ResolvedBackend) -> io::Result<Arc<dyn ObjectStore>> {
@@ -361,13 +412,31 @@ fn build_store(resolved: &ResolvedBackend) -> io::Result<Arc<dyn ObjectStore>> {
     }
 }
 
+fn s3_client_options(aws: &ResolvedAwsConfig) -> ClientOptions {
+    ClientOptions::new()
+        .with_allow_http(aws.allow_http)
+        // Disable total-request timeout so large bucket downloads aren't aborted mid-stream.
+        .with_timeout_disabled()
+        .with_connect_timeout(aws.connect_timeout)
+        .with_read_timeout(aws.read_timeout)
+}
+
+fn s3_retry_config(aws: &ResolvedAwsConfig) -> RetryConfig {
+    RetryConfig {
+        max_retries: aws.max_retries,
+        retry_timeout: aws.retry_timeout,
+        ..RetryConfig::default()
+    }
+}
+
 fn build_s3_store(aws: &ResolvedAwsConfig) -> io::Result<Arc<dyn ObjectStore>> {
     // Ignore `Err`: indicates a process-wide rustls provider is already installed.
     let _ = rustls_graviola::default_provider().install_default();
 
     let mut builder = AmazonS3Builder::new()
         .with_bucket_name(&aws.bucket)
-        .with_allow_http(aws.allow_http)
+        .with_client_options(s3_client_options(aws))
+        .with_retry(s3_retry_config(aws))
         .with_crypto_provider(Arc::new(GraviolaCryptoProvider));
 
     if let Some(region) = aws.region.as_deref() {
@@ -466,6 +535,10 @@ fn resolve_backend(
                 session_token,
                 endpoint,
                 allow_http,
+                max_retries: aws.max_retries,
+                retry_timeout: aws.retry_timeout,
+                connect_timeout: aws.connect_timeout,
+                read_timeout: aws.read_timeout,
             })))
         }
     }
@@ -627,6 +700,9 @@ impl HmacContext for GraviolaHmacSha256Context {
 mod tests {
     use std::{
         collections::HashMap,
+        fmt,
+        future::Future,
+        pin::Pin,
         process,
         sync::{
             Mutex,
@@ -636,6 +712,11 @@ mod tests {
 
     use bevy_asset::io::{AssetReader, Reader};
     use futures_lite::future::block_on;
+    use futures_util::stream::{self, BoxStream};
+    use object_store::{
+        ClientConfigKey, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PutMultipartOptions, PutOptions, PutResult,
+    };
 
     use super::*;
     #[cfg(feature = "compression")]
@@ -644,7 +725,10 @@ mod tests {
     use crate::format::{Encryption, EncryptionKey};
     use crate::{
         format::ExtoConfig,
-        manifest::AwsCacheEnvConfig,
+        manifest::{
+            AwsCacheConfig, DEFAULT_AWS_CONNECT_TIMEOUT, DEFAULT_AWS_MAX_RETRIES,
+            DEFAULT_AWS_READ_TIMEOUT, DEFAULT_AWS_RETRY_TIMEOUT,
+        },
         pack::{ASSET_CACHE_MIN_BYTES, collect_assets, pack_collected_with_cache},
         reader::ExtoAssetReader,
     };
@@ -854,27 +938,19 @@ mod tests {
             dir_env: String::from("EXTO_CACHE_DIR"),
         };
         assert_eq!(resolve_backend(root, &local_cfg, &|_| None).unwrap(), None);
-        assert_eq!(
-            resolve_backend(root, &local_cfg, &|var| {
-                (var == "EXTO_CACHE_DIR").then(|| String::from(".exto-cache"))
+        for (raw, expected) in [
+            (".exto-cache", root.join(".exto-cache")),
+            ("/var/cache/exto", PathBuf::from("/var/cache/exto")),
+        ] {
+            let got = resolve_backend(root, &local_cfg, &|var| {
+                (var == "EXTO_CACHE_DIR").then(|| raw.to_owned())
             })
-            .unwrap(),
-            Some(ResolvedBackend::LocalFs {
-                dir: root.join(".exto-cache"),
-            })
-        );
-        assert_eq!(
-            resolve_backend(root, &local_cfg, &|var| {
-                (var == "EXTO_CACHE_DIR").then(|| String::from("/var/cache/exto"))
-            })
-            .unwrap(),
-            Some(ResolvedBackend::LocalFs {
-                dir: PathBuf::from("/var/cache/exto"),
-            })
-        );
+            .unwrap();
+            assert_eq!(got, Some(ResolvedBackend::LocalFs { dir: expected }));
+        }
 
         // AWS defaults read standard AWS fallback names.
-        let aws_default = CacheBackendConfig::Aws(AwsCacheEnvConfig::default());
+        let aws_default = CacheBackendConfig::Aws(AwsCacheConfig::default());
         let env_defaults = HashMap::from([
             ("AWS_BUCKET_NAME", "game-cache"),
             ("AWS_DEFAULT_REGION", "eu-west-1"),
@@ -897,11 +973,15 @@ mod tests {
                 session_token: Some(String::from("TOKEN_TEST")),
                 endpoint: Some(String::from("http://localhost:9000")),
                 allow_http: true,
+                max_retries: DEFAULT_AWS_MAX_RETRIES,
+                retry_timeout: DEFAULT_AWS_RETRY_TIMEOUT,
+                connect_timeout: DEFAULT_AWS_CONNECT_TIMEOUT,
+                read_timeout: DEFAULT_AWS_READ_TIMEOUT,
             }))
         );
 
         // Custom AWS env var names never fall back to ambient AWS_* values.
-        let aws_custom = CacheBackendConfig::Aws(AwsCacheEnvConfig {
+        let aws_custom = CacheBackendConfig::Aws(AwsCacheConfig {
             bucket: Some(String::from("CUSTOM_BUCKET")),
             region: Some(String::from("CUSTOM_REGION")),
             access_key_id: Some(String::from("CUSTOM_KEY")),
@@ -909,6 +989,10 @@ mod tests {
             session_token: Some(String::from("CUSTOM_TOKEN")),
             endpoint: Some(String::from("CUSTOM_ENDPOINT")),
             allow_http: Some(String::from("CUSTOM_HTTP")),
+            max_retries: 4,
+            retry_timeout: Duration::from_secs(20),
+            connect_timeout: Duration::from_secs(3),
+            read_timeout: Duration::from_secs(60),
         });
         let ambient_plus_bucket = HashMap::from([
             ("CUSTOM_BUCKET", "isolated-bucket"),
@@ -933,27 +1017,25 @@ mod tests {
                 session_token: None,
                 endpoint: None,
                 allow_http: false,
+                max_retries: 4,
+                retry_timeout: Duration::from_secs(20),
+                connect_timeout: Duration::from_secs(3),
+                read_timeout: Duration::from_secs(60),
             }))
         );
 
         // Half-configured credentials and invalid allow_http fail clearly.
-        let half_creds = HashMap::from([
-            ("AWS_BUCKET", "b"),
-            ("AWS_ACCESS_KEY_ID", "only-id"),
-        ]);
-        assert!(
-            resolve_backend(root, &aws_default, &|var| {
-                half_creds.get(var).map(|v| (*v).to_owned())
-            })
-            .is_err()
-        );
-        let bad_http = HashMap::from([("AWS_BUCKET", "b"), ("AWS_ALLOW_HTTP", "maybe")]);
-        assert!(
-            resolve_backend(root, &aws_default, &|var| {
-                bad_http.get(var).map(|v| (*v).to_owned())
-            })
-            .is_err()
-        );
+        for bad_env in [
+            HashMap::from([("AWS_BUCKET", "b"), ("AWS_ACCESS_KEY_ID", "only-id")]),
+            HashMap::from([("AWS_BUCKET", "b"), ("AWS_ALLOW_HTTP", "maybe")]),
+        ] {
+            assert!(
+                resolve_backend(root, &aws_default, &|var| {
+                    bad_env.get(var).map(|v| (*v).to_owned())
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -980,8 +1062,9 @@ mod tests {
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
 
-        // Offline AmazonS3Builder construction succeeds with Graviola TLS + CryptoProvider.
-        let s3 = build_s3_store(&ResolvedAwsConfig {
+        // Offline AmazonS3Builder construction succeeds with Graviola TLS + CryptoProvider,
+        // disabled total timeout, and configured retry/socket timeouts.
+        let aws = ResolvedAwsConfig {
             bucket: String::from("test-bucket"),
             region: Some(String::from("us-east-1")),
             access_key_id: Some(String::from("AKIA_TEST")),
@@ -989,7 +1072,32 @@ mod tests {
             session_token: Some(String::from("TOKEN_TEST")),
             endpoint: Some(String::from("http://127.0.0.1:9000")),
             allow_http: true,
-        });
+            max_retries: 3,
+            retry_timeout: Duration::from_secs(25),
+            connect_timeout: Duration::from_secs(7),
+            read_timeout: Duration::from_secs(45),
+        };
+        let opts = s3_client_options(&aws);
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::AllowHttp).as_deref(),
+            Some("true")
+        );
+        assert_eq!(opts.get_config_value(&ClientConfigKey::Timeout), None);
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::ConnectTimeout)
+                .as_deref(),
+            Some("7s")
+        );
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::ReadTimeout)
+                .as_deref(),
+            Some("45s")
+        );
+        let retry = s3_retry_config(&aws);
+        assert_eq!(retry.max_retries, 3);
+        assert_eq!(retry.retry_timeout, Duration::from_secs(25));
+
+        let s3 = build_s3_store(&aws);
         assert!(s3.is_ok(), "failed to build S3 store: {:?}", s3.err());
     }
 
@@ -1174,6 +1282,252 @@ mod tests {
 
         let reader = ExtoAssetReader::open(cfg).unwrap();
         assert_eq!(read_asset(&reader, "big.txt"), big);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum MockFailureMode {
+        GetForbidden,
+        GetNotFoundPutGeneric,
+    }
+
+    #[derive(Debug)]
+    struct CountingFailingStore {
+        mode: MockFailureMode,
+        get_calls: AtomicUsize,
+        put_calls: AtomicUsize,
+    }
+
+    impl CountingFailingStore {
+        const fn new(mode: MockFailureMode) -> Self {
+            Self {
+                mode,
+                get_calls: AtomicUsize::new(0),
+                put_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl fmt::Display for CountingFailingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("CountingFailingStore")
+        }
+    }
+
+    impl ObjectStore for CountingFailingStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _location: &'life1 ObjectPath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<PutResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(StoreError::Generic {
+                    store: "mock",
+                    source: Box::new(io::Error::other("simulated network timeout")),
+                })
+            })
+        }
+
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _location: &'life1 ObjectPath,
+            _opts: PutMultipartOptions,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = object_store::Result<Box<dyn MultipartUpload>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(StoreError::Generic {
+                    store: "mock",
+                    source: Box::new(io::Error::other("simulated multipart outage")),
+                })
+            })
+        }
+
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 ObjectPath,
+            _options: GetOptions,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<GetResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            let path = location.to_string();
+            let mode = self.mode;
+            Box::pin(async move {
+                match mode {
+                    MockFailureMode::GetForbidden => Err(StoreError::PermissionDenied {
+                        path,
+                        source: Box::new(io::Error::other("simulated 403")),
+                    }),
+                    MockFailureMode::GetNotFoundPutGeneric => Err(StoreError::NotFound {
+                        path,
+                        source: Box::new(io::Error::other("simulated 404")),
+                    }),
+                }
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            Box::pin(stream::empty())
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            Box::pin(stream::empty())
+        }
+
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _prefix: Option<&'life1 ObjectPath>,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<ListResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Err(StoreError::NotImplemented {
+                    operation: String::from("list_with_delimiter"),
+                    implementer: String::from("CountingFailingStore"),
+                })
+            })
+        }
+
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _from: &'life1 ObjectPath,
+            _to: &'life2 ObjectPath,
+            _options: CopyOptions,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Err(StoreError::NotImplemented {
+                    operation: String::from("copy_opts"),
+                    implementer: String::from("CountingFailingStore"),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn circuit_breaker_trips_once_on_auth_or_network_error_and_ignores_misses() {
+        let tmp = TempDir::new("circuit_breaker");
+        let assets = tmp.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let large_len = usize::try_from(ASSET_CACHE_MIN_BYTES).unwrap() + 1024;
+        let big = b"breaker-test-payload-".repeat(large_len / 21 + 1);
+        for i in 0..4 {
+            fs::write(assets.join(format!("small_{i}.txt")), format!("v{i}")).unwrap();
+        }
+        fs::write(assets.join("big_a.bin"), &big).unwrap();
+        fs::write(assets.join("big_b.bin"), &big).unwrap();
+        let (files, _) = collect_assets(&assets).unwrap();
+
+        // 1) PermissionDenied on the first get trips immediately: 1 store call, 1 warning.
+        let out_forbidden = tmp.path().join("out_forbidden");
+        let cfg_forbidden = ExtoConfig::new(4, "gamedat", &out_forbidden).unwrap();
+        let store_403 = Arc::new(CountingFailingStore::new(MockFailureMode::GetForbidden));
+        let spy_403 = SpyCache::new(
+            ObjectStoreCache::from_store(store_403.clone(), None, silent_warn).unwrap(),
+        );
+        pack_collected_with_cache(&files, &out_forbidden, &cfg_forbidden, Some(&spy_403)).unwrap();
+        assert_eq!(store_403.get_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store_403.put_calls.load(Ordering::SeqCst), 0);
+        let warnings_403 = spy_403.stats.warnings.lock().unwrap().clone();
+        assert_eq!(warnings_403.len(), 1);
+        assert!(warnings_403[0].contains("disabling cache for remainder of build"));
+        let reader = ExtoAssetReader::open(cfg_forbidden).unwrap();
+        assert_eq!(read_asset(&reader, "big_a.bin"), big);
+
+        // 2) NotFound misses do not trip; Generic error on the first put trips for remaining buckets.
+        let small_assets = tmp.path().join("small_assets");
+        fs::create_dir_all(&small_assets).unwrap();
+        for i in 0..8 {
+            fs::write(small_assets.join(format!("f_{i}.txt")), format!("s{i}")).unwrap();
+        }
+        let (small_files, _) = collect_assets(&small_assets).unwrap();
+        let out_put_err = tmp.path().join("out_put_err");
+        let cfg_put_err = ExtoConfig::new(4, "gamedat", &out_put_err).unwrap();
+        let store_put_err = Arc::new(CountingFailingStore::new(
+            MockFailureMode::GetNotFoundPutGeneric,
+        ));
+        let spy_put_err = SpyCache::new(
+            ObjectStoreCache::from_store(store_put_err.clone(), None, silent_warn).unwrap(),
+        );
+        pack_collected_with_cache(&small_files, &out_put_err, &cfg_put_err, Some(&spy_put_err))
+            .unwrap();
+        assert_eq!(store_put_err.get_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store_put_err.put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy_put_err.stats.warnings.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn corrupt_cached_asset_does_not_trip_circuit_breaker() {
+        let tmp = TempDir::new("corrupt_asset_no_trip");
+        let assets = tmp.path().join("assets");
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&assets).unwrap();
+
+        let large_len = usize::try_from(ASSET_CACHE_MIN_BYTES).unwrap() + 1024;
+        let big = b"corrupt-asset-recovery-".repeat(large_len / 23 + 1);
+        fs::write(assets.join("big.bin"), &big).unwrap();
+
+        let asset_hash = *blake3::hash(&big).as_bytes();
+        let cache_dir = tmp.path().join("cache_store");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let store = Arc::new(LocalFileSystem::new_with_prefix(&cache_dir).unwrap());
+        let cache = ObjectStoreCache::from_store(store.clone(), None, silent_warn).unwrap();
+
+        // Seed an invalid tag byte for the large asset.
+        let asset_path = asset_object_path(None, 3, &asset_hash);
+        cache
+            .runtime
+            .block_on(store.put(&asset_path, PutPayload::from_static(&[0xff])))
+            .unwrap();
+
+        let spy = SpyCache::new(cache);
+        let cfg = test_config(&out, 0x33);
+        let (files, _) = collect_assets(&assets).unwrap();
+        pack_collected_with_cache(&files, &out, &cfg, Some(&spy)).unwrap();
+
+        assert!(!spy.inner.is_disabled());
+        assert_eq!(spy.stats.bucket_stores.load(Ordering::SeqCst), 1);
+        let healed = spy
+            .inner
+            .runtime
+            .block_on(async { store.get(&asset_path).await.unwrap().bytes().await.unwrap() });
+        assert_eq!(healed[0], ASSET_TAG_COMPRESSED);
     }
 
     #[test]
