@@ -3,7 +3,7 @@
 
 use std::{
     fmt, fs,
-    io::SeekFrom,
+    io::{self, SeekFrom},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -20,7 +20,7 @@ use bevy_exto_assets::{
     ExtoAssetReader, ExtoConfig, bucket_for_path, pack,
 };
 use bevy_reflect::TypePath;
-use futures_lite::{StreamExt, future::block_on};
+use futures_lite::{AsyncRead, StreamExt, future::block_on};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -832,6 +832,21 @@ fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+async fn read_in_chunks(
+    reader: &mut (impl AsyncRead + Unpin + ?Sized),
+    step: usize,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut scratch = vec![0_u8; step];
+    loop {
+        let n = futures_lite::AsyncReadExt::read(reader, &mut scratch).await?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+}
+
 fn verify_multi_chunk_streaming(cfg: ExtoConfig, assets: &Path, expect_compressed: bool) {
     let exact_one_chunk = pseudo_random_bytes(64 * 1024, 1);
     let exact_two_chunks = pseudo_random_bytes(128 * 1024, 2);
@@ -840,6 +855,7 @@ fn verify_multi_chunk_streaming(cfg: ExtoConfig, assets: &Path, expect_compresse
     let mut multi_chunk_mixed = pseudo_random_bytes(80 * 1024, 4);
     multi_chunk_mixed.extend_from_slice(&b"EXTO_CHUNK_TEST_".repeat(5 * 1024));
 
+    write_asset(assets, "empty.bin", b"");
     write_asset(assets, "exact_64k.bin", &exact_one_chunk);
     write_asset(assets, "exact_128k.bin", &exact_two_chunks);
     write_asset(assets, "noise_150k.bin", &multi_chunk_noise);
@@ -854,6 +870,22 @@ fn verify_multi_chunk_streaming(cfg: ExtoConfig, assets: &Path, expect_compresse
     assert_eq!(read_all_bytes(&reader, "mixed_160k.bin"), multi_chunk_mixed);
 
     block_on(async {
+        // Incremental `AsyncRead::poll_read` reads crossing 64 KiB chunk boundaries and empty EOF.
+        let mut empty_stream = reader.read(Path::new("empty.bin")).await.unwrap();
+        assert_eq!(read_in_chunks(&mut empty_stream, 777).await.unwrap(), b"");
+
+        let mut noise_stream = reader.read(Path::new("noise_150k.bin")).await.unwrap();
+        assert_eq!(
+            read_in_chunks(&mut noise_stream, 777).await.unwrap(),
+            multi_chunk_noise
+        );
+
+        let mut mixed_stream = reader.read(Path::new("mixed_160k.bin")).await.unwrap();
+        assert_eq!(
+            read_in_chunks(&mut mixed_stream, 777).await.unwrap(),
+            multi_chunk_mixed
+        );
+
         // Cross-chunk random seeking on an uncompressed multi-chunk entry (plain or encrypted).
         let mut handle = reader.read(Path::new("noise_150k.bin")).await.unwrap();
         let seekable = handle.seekable().unwrap();
@@ -868,6 +900,12 @@ fn verify_multi_chunk_streaming(cfg: ExtoConfig, assets: &Path, expect_compresse
         let mut across_boundary = Vec::new();
         seekable.read_to_end(&mut across_boundary).await.unwrap();
         assert_eq!(across_boundary, multi_chunk_noise[65_530..]);
+
+        seekable.seek(SeekFrom::Start(65_530)).await.unwrap();
+        assert_eq!(
+            read_in_chunks(seekable, 777).await.unwrap(),
+            multi_chunk_noise[65_530..]
+        );
 
         seekable.seek(SeekFrom::End(-32)).await.unwrap();
         let mut tail = Vec::new();
@@ -1004,6 +1042,9 @@ fn encrypted_chunks_reject_mid_stream_tampering_swapping_and_empty_tampering() {
         let mut handle = empty_reader.read(Path::new("zero.bin")).await.unwrap();
         let mut out_buf = Vec::new();
         assert!(handle.read_to_end(&mut out_buf).await.is_err());
+
+        let mut stream_handle = empty_reader.read(Path::new("zero.bin")).await.unwrap();
+        assert!(read_in_chunks(&mut stream_handle, 777).await.is_err());
     });
 }
 

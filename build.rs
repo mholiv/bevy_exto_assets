@@ -133,18 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let pack_cache = open_build_cache(&project_root, manifest_cfg.cache.as_ref());
-    let report = pack::pack_collected_with_cache(
-        &files,
-        &output_dir,
-        &config,
-        pack_cache.as_deref(),
-    )?;
-    let _ = (
-        report.rebuilt_buckets.len(),
-        report.skipped_buckets.len(),
-        report.removed_stale,
-        report.total_assets,
-    );
+    pack::pack_collected_with_cache(&files, &output_dir, &config, pack_cache.as_deref())?;
 
     Ok(())
 }

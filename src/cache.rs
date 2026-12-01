@@ -16,7 +16,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use futures_util::StreamExt;
 use graviola::hashing::{Hash, HashContext, Sha256, hmac};
 use object_store::{
@@ -197,9 +196,9 @@ impl ObjectStoreCache {
                 .await
                 .map_err(|err| self.handle_store_err(err))?;
             let mut pending_tag = leading_byte;
-            let mut chunk = vec![0_u8; chunk_size];
 
             loop {
+                let mut chunk = vec![0_u8; chunk_size];
                 let mut filled = pending_tag.take().map_or(0_usize, |tag| {
                     chunk[0] = tag;
                     1
@@ -221,8 +220,8 @@ impl ObjectStoreCache {
                 if filled == 0 {
                     break;
                 }
-                let payload = Bytes::copy_from_slice(chunk.get(..filled).unwrap_or_default());
-                if let Err(err) = upload.put_part(PutPayload::from(payload)).await {
+                chunk.truncate(filled);
+                if let Err(err) = upload.put_part(PutPayload::from(chunk)).await {
                     let _ = upload.abort().await;
                     return Err(self.handle_store_err(err));
                 }
