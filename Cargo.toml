@@ -7,6 +7,15 @@ edition = "2024"
 default = ["compression", "encryption"]
 compression = ["dep:structured-zstd"]
 encryption = ["dep:aes-gcm-siv"]
+cache = [
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:graviola",
+    "dep:object_store",
+    "dep:reqwest",
+    "dep:rustls-graviola",
+    "dep:tokio",
+]
 
 [dependencies]
 aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, features = ["aes", "alloc"] }
@@ -20,11 +29,25 @@ structured-zstd = { version = "0.4.4", optional = true, default-features = false
 [build-dependencies]
 aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, features = ["aes", "alloc"] }
 blake3 = { version = "1.8", features = ["pure"] }
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true, default-features = false }
+graviola = { version = "0.4", optional = true }
+object_store = { version = "0.14.2", optional = true, default-features = false, features = ["fs", "aws-base", "reqwest"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["http2", "stream", "rustls-no-provider"] }
+rustls-graviola = { version = "0.4", optional = true }
 structured-zstd = { version = "0.4.4", optional = true, default-features = false, features = ["std", "kernel-avx2", "kernel-sve", "kernel-simd128"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "time", "io-util"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 bevy_reflect = { version = "0.20", default-features = false }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false }
+graviola = "0.4"
+object_store = { version = "0.14.2", default-features = false, features = ["fs", "aws-base", "reqwest"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "stream", "rustls-no-provider"] }
+rustls-graviola = "0.4"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [lints.rust]

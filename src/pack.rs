@@ -158,6 +158,96 @@ fn visit_dir(
     Ok(())
 }
 
+/// Minimum raw asset size eligible for per-asset compressed caching.
+// shortcut: fixed 256 KiB threshold avoids remote RTT amplification on small files; make configurable if needed
+pub const ASSET_CACHE_MIN_BYTES: u64 = 256 * 1024;
+
+/// Build-time cache hook for deterministic buckets and large compressed asset payloads.
+///
+/// Cache operations are non-fatal: returning `Err` causes the packer to warn and fall back to
+/// local packing.
+pub trait PackCache {
+    /// Streams a cached bucket for `digest` into `dest`, returning `Ok(true)` on hit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the backend fails to read or stream the bucket.
+    fn fetch_bucket(&self, digest: &[u8; 32], dest: &mut File) -> io::Result<bool>;
+
+    /// Uploads a built bucket file at `src` under `digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the backend fails to store the bucket.
+    fn store_bucket(&self, digest: &[u8; 32], src: &Path) -> io::Result<()>;
+
+    /// Fetches a cached compressed payload for `(level, asset_hash)` into `dest`.
+    ///
+    /// Returns `Ok(None)` on miss, `Ok(Some(0))` if cached as incompressible, or `Ok(Some(len))`
+    /// when `len` compressed bytes were written to `dest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the backend fails to read or stream the cached asset.
+    fn fetch_asset(
+        &self,
+        level: i32,
+        asset_hash: &[u8; 32],
+        dest: &mut File,
+    ) -> io::Result<Option<u64>>;
+
+    /// Stores either a compressed asset file (`Some(path)`) or an incompressible sentinel (`None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the backend fails to store the cached asset.
+    fn store_asset(
+        &self,
+        level: i32,
+        asset_hash: &[u8; 32],
+        compressed_src: Option<&Path>,
+    ) -> io::Result<()>;
+
+    /// Reports a non-fatal cache warning.
+    fn warn(&self, message: &str);
+}
+
+struct EntryDigestInfo {
+    size: u64,
+    asset_hash: Option<[u8; 32]>,
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn persist_to(mut self, target: &Path) -> io::Result<()> {
+        let Some(tmp_path) = self.0.take() else {
+            return Ok(());
+        };
+        if let Err(err) = fs::rename(&tmp_path, target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Packs all sorted `files` into `output_dir` using `config`, rebuilding only buckets whose
 /// content digest or codec settings changed.
 ///
@@ -169,6 +259,22 @@ pub fn pack_collected(
     files: &[SourceAsset],
     output_dir: &Path,
     config: &ExtoConfig,
+) -> io::Result<PackReport> {
+    pack_collected_with_cache(files, output_dir, config, None)
+}
+
+/// Packs all sorted `files` into `output_dir` using `config` and an optional build cache.
+///
+/// # Errors
+///
+/// Propagates local filesystem I/O errors or returns [`io::ErrorKind::InvalidData`] if a file
+/// changes size while being hashed/packed, exceeds format size limits, or fails
+/// compression/encryption. Cache errors are non-fatal and fall back to local packing.
+pub fn pack_collected_with_cache(
+    files: &[SourceAsset],
+    output_dir: &Path,
+    config: &ExtoConfig,
+    cache: Option<&dyn PackCache>,
 ) -> io::Result<PackReport> {
     fs::create_dir_all(output_dir)?;
 
@@ -198,6 +304,7 @@ pub fn pack_collected(
             config,
             cipher.as_ref(),
             &mut compressor,
+            cache,
         )?;
         if rebuilt {
             rebuilt_buckets.push(index);
@@ -222,6 +329,7 @@ fn sync_bucket(
     config: &ExtoConfig,
     cipher: Option<&BucketCipher>,
     compressor: &mut Option<BucketCompressor>,
+    cache: Option<&dyn PackCache>,
 ) -> io::Result<bool> {
     let entry_count = u32::try_from(entries.len()).map_err(|_| {
         io::Error::new(
@@ -230,12 +338,27 @@ fn sync_bucket(
         )
     })?;
 
+    let track_asset_hashes =
+        cache.is_some() && matches!(config.compression(), Compression::Zstd(_));
     // shortcut: hashes source bytes per bucket on asset change; add an OUT_DIR stat cache if asset sets grow to multi-GB
-    let (digest, sizes) = compute_bucket_digest(index, entries, config)?;
+    let (digest, entry_infos) =
+        compute_bucket_digest(index, entries, config, track_asset_hashes)?;
     let target_path = config.bucket_path_in(output_dir, index);
 
     if is_bucket_up_to_date(&target_path, digest, entry_count, config.is_encrypted()) {
         return Ok(false);
+    }
+
+    if let Some(cache) = cache
+        && try_restore_bucket_from_cache(
+            cache,
+            &target_path,
+            digest,
+            entry_count,
+            config.is_encrypted(),
+        )?
+    {
+        return Ok(true);
     }
 
     let bucket_compressor = match compressor {
@@ -247,13 +370,62 @@ fn sync_bucket(
         index,
         &target_path,
         entries,
-        &sizes,
+        &entry_infos,
         digest,
         entry_count,
         config,
         bucket_compressor,
         cipher,
+        cache,
     )?;
+
+    if let Some(cache) = cache
+        && let Err(err) = cache.store_bucket(&digest, &target_path)
+    {
+        cache.warn(&format!("cache bucket store failed: {err}"));
+    }
+
+    Ok(true)
+}
+
+fn try_restore_bucket_from_cache(
+    cache: &dyn PackCache,
+    target_path: &Path,
+    expected_digest: [u8; 32],
+    expected_entries: u32,
+    expected_encrypted: bool,
+) -> io::Result<bool> {
+    let (tmp_path, mut tmp_file) = create_temp_bucket_file(target_path, &NEXT_TEMP_ID)?;
+    let tmp_guard = TempFileGuard::new(tmp_path);
+
+    let hit = match cache.fetch_bucket(&expected_digest, &mut tmp_file) {
+        Ok(hit) => hit,
+        Err(err) => {
+            cache.warn(&format!("cache bucket fetch failed: {err}"));
+            return Ok(false);
+        }
+    };
+    if !hit {
+        return Ok(false);
+    }
+
+    if let Err(err) = tmp_file.flush() {
+        cache.warn(&format!("cache bucket flush failed: {err}"));
+        return Ok(false);
+    }
+    drop(tmp_file);
+
+    if !is_bucket_up_to_date(
+        tmp_guard.path(),
+        expected_digest,
+        expected_entries,
+        expected_encrypted,
+    ) {
+        cache.warn("ignoring corrupt cached bucket; rebuilding locally");
+        return Ok(false);
+    }
+
+    tmp_guard.persist_to(target_path)?;
     Ok(true)
 }
 
@@ -261,7 +433,8 @@ fn compute_bucket_digest(
     index: usize,
     entries: &[&SourceAsset],
     config: &ExtoConfig,
-) -> io::Result<([u8; 32], Vec<u64>)> {
+    track_asset_hashes: bool,
+) -> io::Result<([u8; 32], Vec<EntryDigestInfo>)> {
     let mut hasher = blake3::Hasher::new_derive_key("bevy_exto_assets v1 bucket digest");
     hasher.update(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
 
@@ -288,7 +461,7 @@ fn compute_bucket_digest(
         }
     }
 
-    let mut sizes = Vec::with_capacity(entries.len());
+    let mut entry_infos = Vec::with_capacity(entries.len());
     let mut buf = vec![0_u8; 64 * 1024];
 
     for entry in entries {
@@ -306,6 +479,9 @@ fn compute_bucket_digest(
         hasher.update(path_bytes);
         hasher.update(&expected_len.to_le_bytes());
 
+        let mut asset_hasher =
+            (track_asset_hashes && expected_len >= ASSET_CACHE_MIN_BYTES).then(blake3::Hasher::new);
+
         let mut total_read = 0_u64;
         loop {
             let n = file.read(&mut buf)?;
@@ -314,6 +490,9 @@ fn compute_bucket_digest(
             }
             if let Some(chunk) = buf.get(..n) {
                 hasher.update(chunk);
+                if let Some(entry_hasher) = asset_hasher.as_mut() {
+                    entry_hasher.update(chunk);
+                }
             }
             total_read = total_read
                 .checked_add(u64::try_from(n).unwrap_or(u64::MAX))
@@ -326,10 +505,13 @@ fn compute_bucket_digest(
                 format!("asset changed while hashing: {}", entry.full_path.display()),
             ));
         }
-        sizes.push(expected_len);
+        entry_infos.push(EntryDigestInfo {
+            size: expected_len,
+            asset_hash: asset_hasher.map(|h| *h.finalize().as_bytes()),
+        });
     }
 
-    Ok((*hasher.finalize().as_bytes(), sizes))
+    Ok((*hasher.finalize().as_bytes(), entry_infos))
 }
 
 fn is_bucket_up_to_date(
@@ -367,36 +549,30 @@ fn write_bucket_atomic(
     index: usize,
     target_path: &Path,
     entries: &[&SourceAsset],
-    sizes: &[u64],
+    entry_infos: &[EntryDigestInfo],
     digest: [u8; 32],
     entry_count: u32,
     config: &ExtoConfig,
     compressor: &mut BucketCompressor,
     cipher: Option<&BucketCipher>,
+    cache: Option<&dyn PackCache>,
 ) -> io::Result<()> {
     let (tmp_path, file) = create_temp_bucket_file(target_path, &NEXT_TEMP_ID)?;
-    let write_result = write_bucket_file(
+    let tmp_guard = TempFileGuard::new(tmp_path);
+    write_bucket_file(
         index,
+        target_path,
         file,
         entries,
-        sizes,
+        entry_infos,
         digest,
         entry_count,
         config,
         compressor,
         cipher,
-    );
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    Ok(())
+        cache,
+    )?;
+    tmp_guard.persist_to(target_path)
 }
 
 fn create_temp_bucket_file(
@@ -408,6 +584,7 @@ fn create_temp_bucket_file(
         let seq = counter.fetch_add(1, Ordering::Relaxed);
         let tmp_path = temp_bucket_path(target_path, pid, seq);
         match OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&tmp_path)
@@ -441,14 +618,16 @@ fn temp_bucket_path(target_path: &Path, pid: u32, seq: usize) -> PathBuf {
 )]
 fn write_bucket_file(
     index: usize,
+    target_path: &Path,
     file: File,
     entries: &[&SourceAsset],
-    sizes: &[u64],
+    entry_infos: &[EntryDigestInfo],
     digest: [u8; 32],
     entry_count: u32,
     config: &ExtoConfig,
     compressor: &mut BucketCompressor,
     cipher: Option<&BucketCipher>,
+    cache: Option<&dyn PackCache>,
 ) -> io::Result<()> {
     let mut writer = BufWriter::new(file);
 
@@ -458,18 +637,19 @@ fn write_bucket_file(
     let mut current_offset = u64::try_from(HEADER_SIZE)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header size overflow"))?;
     let mut written_entries = Vec::with_capacity(entries.len());
-    let compress_enabled = config.compression() != Compression::None;
 
-    for (entry, &expected_len) in entries.iter().zip(sizes) {
+    for (entry, info) in entries.iter().zip(entry_infos) {
         let (entry_flags, stored_len) = write_entry_payload(
             index,
+            target_path,
             entry,
-            expected_len,
+            info,
             current_offset,
             &digest,
-            compress_enabled,
+            config.compression(),
             compressor,
             cipher,
+            cache,
             &mut writer,
         )?;
 
@@ -478,7 +658,7 @@ fn write_bucket_file(
             flags: entry_flags,
             offset: current_offset,
             stored_len,
-            raw_len: expected_len,
+            raw_len: info.size,
         });
 
         current_offset = current_offset
@@ -612,15 +792,18 @@ impl<W: Write> Write for EntrySink<'_, W> {
 )]
 fn write_entry_payload(
     index: usize,
+    target_path: &Path,
     entry: &SourceAsset,
-    expected_len: u64,
+    info: &EntryDigestInfo,
     start_offset: u64,
     digest: &[u8; 32],
-    compress_enabled: bool,
+    compression: Compression,
     compressor: &mut BucketCompressor,
     cipher: Option<&BucketCipher>,
+    cache: Option<&dyn PackCache>,
     writer: &mut (impl Write + Seek),
 ) -> io::Result<(u8, u64)> {
+    let expected_len = info.size;
     let mut source = File::open(&entry.full_path)?;
     let make_cipher = |flags| {
         cipher
@@ -628,21 +811,42 @@ fn write_entry_payload(
             .transpose()
     };
 
-    if compress_enabled && expected_len > 0 {
-        let mut sink = EntrySink::open(writer, make_cipher(ENTRY_FLAG_COMPRESSED)?, expected_len);
-        match compressor.compress_stream_if_smaller(&mut source, expected_len, &mut sink)? {
-            StreamCompressOutcome::Compressed { written } => {
-                return Ok((ENTRY_FLAG_COMPRESSED, sink.finish(written)?));
+    if let Compression::Zstd(level) = compression
+        && expected_len > 0
+    {
+        if let (Some(cache), Some(asset_hash)) = (cache, info.asset_hash) {
+            if let Some(written) = write_cached_compressed_entry(
+                target_path,
+                entry,
+                expected_len,
+                start_offset,
+                level,
+                &asset_hash,
+                cache,
+                &mut source,
+                compressor,
+                make_cipher,
+                writer,
+            )? {
+                return Ok(written);
             }
-            StreamCompressOutcome::NotSmaller => {}
-            StreamCompressOutcome::SourceLengthMismatch => {
-                return Err(asset_changed_err(&entry.full_path));
+        } else {
+            let mut sink =
+                EntrySink::open(writer, make_cipher(ENTRY_FLAG_COMPRESSED)?, expected_len);
+            match compressor.compress_stream_if_smaller(&mut source, expected_len, &mut sink)? {
+                StreamCompressOutcome::Compressed { written } => {
+                    return Ok((ENTRY_FLAG_COMPRESSED, sink.finish(written)?));
+                }
+                StreamCompressOutcome::NotSmaller => {}
+                StreamCompressOutcome::SourceLengthMismatch => {
+                    return Err(asset_changed_err(&entry.full_path));
+                }
             }
+            drop(sink);
+            // Rewind over any aborted compressed bytes before streaming the raw fallback.
+            writer.seek(SeekFrom::Start(start_offset))?;
+            source.seek(SeekFrom::Start(0))?;
         }
-        drop(sink);
-        // Rewind over any aborted compressed bytes before streaming the raw fallback.
-        writer.seek(SeekFrom::Start(start_offset))?;
-        source.seek(SeekFrom::Start(0))?;
     }
 
     let mut reader = BufReader::new(source);
@@ -652,6 +856,88 @@ fn write_entry_payload(
         return Err(asset_changed_err(&entry.full_path));
     }
     Ok((0_u8, sink.finish(copied)?))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-entry cache helper threading bucket context and reusable codec handles"
+)]
+fn write_cached_compressed_entry(
+    target_path: &Path,
+    entry: &SourceAsset,
+    expected_len: u64,
+    start_offset: u64,
+    level: i32,
+    asset_hash: &[u8; 32],
+    cache: &dyn PackCache,
+    source: &mut File,
+    compressor: &mut BucketCompressor,
+    make_cipher: impl Fn(u8) -> io::Result<Option<codec::EntryCipher>>,
+    writer: &mut (impl Write + Seek),
+) -> io::Result<Option<(u8, u64)>> {
+    let (tmp_path, mut tmp_file) = create_temp_bucket_file(target_path, &NEXT_TEMP_ID)?;
+    let tmp_guard = TempFileGuard::new(tmp_path);
+
+    match cache.fetch_asset(level, asset_hash, &mut tmp_file) {
+        Ok(Some(0)) => return Ok(None),
+        Ok(Some(len)) if len < expected_len => {
+            tmp_file.flush()?;
+            tmp_file.seek(SeekFrom::Start(0))?;
+            let mut reader = BufReader::new(&mut tmp_file);
+            let mut sink =
+                EntrySink::open(writer, make_cipher(ENTRY_FLAG_COMPRESSED)?, expected_len);
+            let copied = io::copy(&mut reader, &mut sink)?;
+            if copied == len {
+                return Ok(Some((ENTRY_FLAG_COMPRESSED, sink.finish(copied)?)));
+            }
+            drop(sink);
+            writer.seek(SeekFrom::Start(start_offset))?;
+            cache.warn("cached compressed asset length mismatch; recompressing locally");
+        }
+        Ok(Some(_)) => {
+            cache.warn("ignoring invalid cached compressed asset; recompressing locally");
+        }
+        Ok(None) => {}
+        Err(err) => {
+            cache.warn(&format!("cache asset fetch failed: {err}"));
+        }
+    }
+
+    tmp_file.set_len(0)?;
+    tmp_file.seek(SeekFrom::Start(0))?;
+    let mut tmp_writer = BufWriter::new(tmp_file);
+    match compressor.compress_stream_if_smaller(source, expected_len, &mut tmp_writer)? {
+        StreamCompressOutcome::Compressed { written } => {
+            tmp_writer.flush()?;
+            let mut tmp_file = tmp_writer
+                .into_inner()
+                .map_err(io::IntoInnerError::into_error)?;
+            if let Err(err) = cache.store_asset(level, asset_hash, Some(tmp_guard.path())) {
+                cache.warn(&format!("cache asset store failed: {err}"));
+            }
+            tmp_file.seek(SeekFrom::Start(0))?;
+            let mut reader = BufReader::new(tmp_file);
+            let mut sink =
+                EntrySink::open(writer, make_cipher(ENTRY_FLAG_COMPRESSED)?, expected_len);
+            let copied = io::copy(&mut reader, &mut sink)?;
+            if copied != written {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compressed temp file length mismatch",
+                ));
+            }
+            Ok(Some((ENTRY_FLAG_COMPRESSED, sink.finish(copied)?)))
+        }
+        StreamCompressOutcome::NotSmaller => {
+            drop(tmp_writer);
+            if let Err(err) = cache.store_asset(level, asset_hash, None) {
+                cache.warn(&format!("cache asset store failed: {err}"));
+            }
+            source.seek(SeekFrom::Start(0))?;
+            Ok(None)
+        }
+        StreamCompressOutcome::SourceLengthMismatch => Err(asset_changed_err(&entry.full_path)),
+    }
 }
 
 fn encode_toc(entries: &[WrittenEntry<'_>]) -> io::Result<Vec<u8>> {

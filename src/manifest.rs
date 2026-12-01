@@ -17,6 +17,52 @@ use crate::format::{
 
 const SECTION_NAME: &str = "bevy_exto_assets";
 
+/// Default environment variable name holding the `localfs` cache directory path.
+pub const DEFAULT_LOCALFS_CACHE_DIR_ENV: &str = "EXTO_CACHE_DIR";
+
+/// Build cache configuration parsed from `[package.metadata.bevy_exto_assets.cache]`
+/// (or `[workspace.metadata.bevy_exto_assets.cache]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheManifestConfig {
+    /// Optional normalized object key prefix (forward-slash separated, no leading/trailing `/`).
+    pub prefix: Option<String>,
+    /// Selected cache backend and its environment variable mapping.
+    pub backend: CacheBackendConfig,
+}
+
+/// Selected build cache backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheBackendConfig {
+    /// Local filesystem directory configured via an environment variable.
+    LocalFs {
+        /// Environment variable name holding the cache directory path.
+        dir_env: String,
+    },
+    /// AWS S3 (or S3-compatible) store configured via environment variables.
+    Aws(AwsCacheEnvConfig),
+}
+
+/// Optional custom environment variable names for AWS S3 cache configuration.
+///
+/// Any `None` field uses the standard AWS / `object_store` default environment variable names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwsCacheEnvConfig {
+    /// Custom env var for S3 bucket name.
+    pub bucket: Option<String>,
+    /// Custom env var for AWS region.
+    pub region: Option<String>,
+    /// Custom env var for AWS access key ID.
+    pub access_key_id: Option<String>,
+    /// Custom env var for AWS secret access key.
+    pub secret_access_key: Option<String>,
+    /// Custom env var for AWS session token.
+    pub session_token: Option<String>,
+    /// Custom env var for custom S3 endpoint URL.
+    pub endpoint: Option<String>,
+    /// Custom env var for allowing plain HTTP endpoints.
+    pub allow_http: Option<String>,
+}
+
 /// Source from which `build.rs` resolves the 256-bit AES-256-GCM-SIV encryption key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncryptionKeySource {
@@ -39,6 +85,8 @@ pub struct ManifestConfig {
     pub encryption_key: Option<EncryptionKeySource>,
     /// Whether to embed the resolved encryption key into the compiled binary (`true` by default).
     pub embed_key: bool,
+    /// Optional build-time cache configuration (ignored when the `cache` feature is disabled).
+    pub cache: Option<CacheManifestConfig>,
 }
 
 struct RawManifestFields<'a> {
@@ -50,6 +98,7 @@ struct RawManifestFields<'a> {
     encryption_enabled: bool,
     embed_key: Option<bool>,
     key_sources: Vec<EncryptionKeySource>,
+    cache: Option<CacheManifestConfig>,
 }
 
 impl Default for RawManifestFields<'_> {
@@ -63,6 +112,7 @@ impl Default for RawManifestFields<'_> {
             encryption_enabled: false,
             embed_key: None,
             key_sources: Vec::new(),
+            cache: None,
         }
     }
 }
@@ -298,6 +348,7 @@ pub fn parse_manifest_config(toml_source: &str) -> io::Result<ManifestConfig> {
         config,
         encryption_key,
         embed_key,
+        cache: fields.cache,
     })
 }
 
@@ -350,6 +401,12 @@ fn parse_section_fields(table: &dyn TableLike) -> io::Result<RawManifestFields<'
             "encryption_key_env" | "encryption_key_file" => {
                 fields.key_sources.push(parse_key_source_field(key, item)?);
             }
+            "cache" => {
+                let cache_table = item.as_table_like().ok_or_else(|| {
+                    invalid_data("`cache` in metadata.bevy_exto_assets must be a TOML table")
+                })?;
+                fields.cache = Some(parse_cache_section(cache_table)?);
+            }
             other => {
                 return Err(invalid_data(format!(
                     "unknown key {other:?} in metadata.bevy_exto_assets"
@@ -361,22 +418,140 @@ fn parse_section_fields(table: &dyn TableLike) -> io::Result<RawManifestFields<'
     Ok(fields)
 }
 
-fn parse_key_source_field(key: &str, item: &Item) -> io::Result<EncryptionKeySource> {
+fn parse_env_var_name(field: &str, item: &Item) -> io::Result<String> {
     let raw = item.as_str().ok_or_else(|| {
         invalid_data(format!(
-            "`{key}` in metadata.bevy_exto_assets must be a string"
+            "`{field}` in metadata.bevy_exto_assets must be a string"
         ))
     })?;
-    match key {
-        "encryption_key_env" => {
-            if raw.is_empty() || raw.contains(['=', '\0', '\n', '\r']) {
+    if raw.is_empty() || raw.contains(['=', '\0', '\n', '\r']) {
+        return Err(invalid_data(format!(
+            "`{field}` in metadata.bevy_exto_assets must be a valid environment variable name"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_cache_section(table: &dyn TableLike) -> io::Result<CacheManifestConfig> {
+    let mut backend_kind: Option<&str> = None;
+    let mut prefix: Option<String> = None;
+    let mut dir_env: Option<String> = None;
+    let mut aws = AwsCacheEnvConfig::default();
+
+    for (key, item) in table.iter() {
+        match key {
+            "backend" => {
+                let raw = item.as_str().ok_or_else(|| {
+                    invalid_data(
+                        "`cache.backend` in metadata.bevy_exto_assets must be \"aws\" or \"localfs\"",
+                    )
+                })?;
+                match raw {
+                    "aws" | "localfs" => backend_kind = Some(raw),
+                    other => {
+                        return Err(invalid_data(format!(
+                            "`cache.backend` in metadata.bevy_exto_assets must be \"aws\" or \"localfs\", got {other:?}"
+                        )));
+                    }
+                }
+            }
+            "prefix" => {
+                let raw = item.as_str().ok_or_else(|| {
+                    invalid_data("`cache.prefix` in metadata.bevy_exto_assets must be a string")
+                })?;
+                prefix = normalize_cache_prefix(raw)?;
+            }
+            "dir_env" => dir_env = Some(parse_env_var_name("cache.dir_env", item)?),
+            "bucket_env" => aws.bucket = Some(parse_env_var_name("cache.bucket_env", item)?),
+            "region_env" => aws.region = Some(parse_env_var_name("cache.region_env", item)?),
+            "access_key_id_env" => {
+                aws.access_key_id = Some(parse_env_var_name("cache.access_key_id_env", item)?);
+            }
+            "secret_access_key_env" => {
+                aws.secret_access_key =
+                    Some(parse_env_var_name("cache.secret_access_key_env", item)?);
+            }
+            "session_token_env" => {
+                aws.session_token = Some(parse_env_var_name("cache.session_token_env", item)?);
+            }
+            "endpoint_env" => {
+                aws.endpoint = Some(parse_env_var_name("cache.endpoint_env", item)?);
+            }
+            "allow_http_env" => {
+                aws.allow_http = Some(parse_env_var_name("cache.allow_http_env", item)?);
+            }
+            other => {
+                return Err(invalid_data(format!(
+                    "unknown key {other:?} in metadata.bevy_exto_assets.cache"
+                )));
+            }
+        }
+    }
+
+    let has_aws_env = aws != AwsCacheEnvConfig::default();
+    let backend = match backend_kind {
+        Some("localfs") => {
+            if has_aws_env {
                 return Err(invalid_data(
-                    "`encryption_key_env` in metadata.bevy_exto_assets must be a valid environment variable name",
+                    "AWS cache env keys in metadata.bevy_exto_assets.cache are only valid when `backend` is \"aws\"",
                 ));
             }
-            Ok(EncryptionKeySource::Env(raw.to_owned()))
+            CacheBackendConfig::LocalFs {
+                dir_env: dir_env.unwrap_or_else(|| DEFAULT_LOCALFS_CACHE_DIR_ENV.to_owned()),
+            }
         }
+        Some("aws") => {
+            if dir_env.is_some() {
+                return Err(invalid_data(
+                    "`cache.dir_env` in metadata.bevy_exto_assets.cache is only valid when `backend` is \"localfs\"",
+                ));
+            }
+            CacheBackendConfig::Aws(aws)
+        }
+        _ => {
+            return Err(invalid_data(
+                "`cache.backend` in metadata.bevy_exto_assets.cache is required and must be \"aws\" or \"localfs\"",
+            ));
+        }
+    };
+
+    Ok(CacheManifestConfig { prefix, backend })
+}
+
+fn normalize_cache_prefix(raw: &str) -> io::Result<Option<String>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.contains(['\\', '\0', '\n', '\r']) {
+        return Err(invalid_data(
+            "`cache.prefix` in metadata.bevy_exto_assets must not contain backslashes or control characters",
+        ));
+    }
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let segments: Option<Vec<&str>> = trimmed
+        .split('/')
+        .map(|seg| (!seg.is_empty() && seg != "." && seg != "..").then_some(seg))
+        .collect();
+    let parts = segments.ok_or_else(|| {
+        invalid_data(
+            "`cache.prefix` in metadata.bevy_exto_assets must not contain empty, `.`, or `..` path segments",
+        )
+    })?;
+    Ok(Some(parts.join("/")))
+}
+
+fn parse_key_source_field(key: &str, item: &Item) -> io::Result<EncryptionKeySource> {
+    match key {
+        "encryption_key_env" => Ok(EncryptionKeySource::Env(parse_env_var_name(key, item)?)),
         "encryption_key_file" => {
+            let raw = item.as_str().ok_or_else(|| {
+                invalid_data(format!(
+                    "`{key}` in metadata.bevy_exto_assets must be a string"
+                ))
+            })?;
             if raw.is_empty() || raw.contains(['\0', '\n', '\r']) {
                 return Err(invalid_data(
                     "`encryption_key_file` in metadata.bevy_exto_assets must not be empty or contain control characters",
@@ -760,6 +935,166 @@ mod tests {
                 "expected error for:\n{toml}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_invalid_cache_configs() {
+        let cases = [
+            // Cache must be a table
+            r#"
+            [package.metadata.bevy_exto_assets]
+            cache = "aws"
+            "#,
+            // Cache backend is required and only supports "aws" or "localfs"
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            prefix = "ci"
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "auto"
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "gcs"
+            "#,
+            // Cross-backend env keys rejected
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "localfs"
+            bucket_env = "MY_BUCKET"
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "aws"
+            dir_env = "MY_CACHE_DIR"
+            "#,
+            // Unknown cache key
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "aws"
+            unknown_key = "x"
+            "#,
+            // Invalid cache env var name
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "aws"
+            bucket_env = "BAD=NAME"
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "localfs"
+            dir_env = ""
+            "#,
+            // Unsafe cache prefixes
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "localfs"
+            prefix = "../escape"
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "localfs"
+            prefix = "a//b"
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "localfs"
+            prefix = "a\\b"
+            "#,
+        ];
+
+        for toml in cases {
+            assert!(
+                parse_manifest_config(toml).is_err(),
+                "expected error for:\n{toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_cache_localfs_and_aws_settings() {
+        let local_default = parse_manifest_config(
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "localfs"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            local_default.cache,
+            Some(CacheManifestConfig {
+                prefix: None,
+                backend: CacheBackendConfig::LocalFs {
+                    dir_env: DEFAULT_LOCALFS_CACHE_DIR_ENV.to_owned(),
+                },
+            })
+        );
+
+        let local_custom = parse_manifest_config(
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "localfs"
+            dir_env = "MY_GAME_CACHE"
+            prefix = "/team/game/"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            local_custom.cache,
+            Some(CacheManifestConfig {
+                prefix: Some(String::from("team/game")),
+                backend: CacheBackendConfig::LocalFs {
+                    dir_env: String::from("MY_GAME_CACHE"),
+                },
+            })
+        );
+
+        let aws_default = parse_manifest_config(
+            r#"
+            [workspace.metadata.bevy_exto_assets]
+            cache = { backend = "aws", prefix = "" }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            aws_default.cache,
+            Some(CacheManifestConfig {
+                prefix: None,
+                backend: CacheBackendConfig::Aws(AwsCacheEnvConfig::default()),
+            })
+        );
+
+        let aws_custom = parse_manifest_config(
+            r#"
+            [package.metadata.bevy_exto_assets.cache]
+            backend = "aws"
+            prefix = "exto/ci"
+            bucket_env = "GAME_S3_BUCKET"
+            region_env = "GAME_S3_REGION"
+            access_key_id_env = "GAME_S3_KEY"
+            secret_access_key_env = "GAME_S3_SECRET"
+            session_token_env = "GAME_S3_TOKEN"
+            endpoint_env = "GAME_S3_ENDPOINT"
+            allow_http_env = "GAME_S3_HTTP"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            aws_custom.cache,
+            Some(CacheManifestConfig {
+                prefix: Some(String::from("exto/ci")),
+                backend: CacheBackendConfig::Aws(AwsCacheEnvConfig {
+                    bucket: Some(String::from("GAME_S3_BUCKET")),
+                    region: Some(String::from("GAME_S3_REGION")),
+                    access_key_id: Some(String::from("GAME_S3_KEY")),
+                    secret_access_key: Some(String::from("GAME_S3_SECRET")),
+                    session_token: Some(String::from("GAME_S3_TOKEN")),
+                    endpoint: Some(String::from("GAME_S3_ENDPOINT")),
+                    allow_http: Some(String::from("GAME_S3_HTTP")),
+                }),
+            })
+        );
     }
 
     #[test]

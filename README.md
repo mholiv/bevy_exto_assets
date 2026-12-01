@@ -34,12 +34,40 @@ Generate a 256-bit Base64 key with `openssl rand -base64 32`.
 
 At build time, `bevy_exto_assets` writes `0.<ext>` .. `(buckets - 1).<ext>` into the output directory next to your compiled binary. When shipping your game, distribute that bucket directory alongside your executable.
 
+## Build Cache (Optional)
+
+Enable the opt-in `cache` feature (default off, build-time only—never linked into your game binary) to cache packed buckets and large compressed assets (`>= 256 KiB`) across clean builds and CI runs via `localfs` or AWS S3 (or S3-compatible stores):
+
+```toml
+[dependencies]
+bevy_exto_assets = { version = "0.1", features = ["cache"] }
+
+[package.metadata.bevy_exto_assets.cache]
+backend = "aws" # "aws" | "localfs" (required when this table is present)
+prefix = "exto" # optional key prefix inside the bucket or cache dir
+
+# AWS env var names (all optional; shown values are the defaults):
+bucket_env = "AWS_BUCKET"               # falls back to AWS_BUCKET_NAME if uncustomized
+region_env = "AWS_REGION"               # falls back to AWS_DEFAULT_REGION if uncustomized
+access_key_id_env = "AWS_ACCESS_KEY_ID"
+secret_access_key_env = "AWS_SECRET_ACCESS_KEY"
+session_token_env = "AWS_SESSION_TOKEN"
+endpoint_env = "AWS_ENDPOINT_URL_S3"    # falls back to AWS_ENDPOINT_URL, AWS_ENDPOINT if uncustomized
+allow_http_env = "AWS_ALLOW_HTTP"
+
+# For backend = "localfs", use dir_env instead of AWS keys:
+# dir_env = "EXTO_CACHE_DIR"            # relative paths resolve from project root
+```
+
+Cache settings in `Cargo.toml` are ignored when the `cache` feature is off, so local builds can leave it disabled while CI enables `--features bevy_exto_assets/cache`. Cache errors or unset env vars emit a `cargo::warning` and fall back to local packing. Note that cached compressed assets are stored unencrypted (treat the cache store as trusted).
+
 ## Cargo Features
 
-Both features are enabled by default:
+`compression` and `encryption` are enabled by default; `cache` is opt-in:
 
 - `compression`: enables Zstandard compression (`structured-zstd`). When disabled, compression defaults to `"none"`.
 - `encryption`: enables AES-256-GCM-SIV encryption (`aes-gcm-siv`).
+- `cache`: enables build-time `localfs` / AWS S3 bucket and compressed-asset caching (`object_store` + `rustls-graviola`).
 
 To disable either dependency at both build time and runtime:
 

@@ -7,6 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "cache")]
+#[path = "src/cache.rs"]
+mod cache;
 #[expect(
     dead_code,
     reason = "build script only uses encode/encrypt paths from shared codec module"
@@ -21,6 +24,10 @@ mod codec;
 mod format;
 #[path = "src/manifest.rs"]
 mod manifest;
+#[expect(
+    dead_code,
+    reason = "build script only calls `pack_collected_with_cache` from shared pack module"
+)]
 #[path = "src/pack.rs"]
 mod pack;
 
@@ -125,7 +132,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo::rerun-if-changed={}", file.full_path.display());
     }
 
-    let report = pack::pack_collected(&files, &output_dir, &config)?;
+    let pack_cache = open_build_cache(&project_root, manifest_cfg.cache.as_ref());
+    let report = pack::pack_collected_with_cache(
+        &files,
+        &output_dir,
+        &config,
+        pack_cache.as_deref(),
+    )?;
     let _ = (
         report.rebuilt_buckets.len(),
         report.skipped_buckets.len(),
@@ -134,6 +147,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     Ok(())
+}
+
+#[cfg(feature = "cache")]
+fn open_build_cache(
+    project_root: &Path,
+    cache_cfg: Option<&manifest::CacheManifestConfig>,
+) -> Option<Box<dyn pack::PackCache>> {
+    let cfg = cache_cfg?;
+    match cache::ObjectStoreCache::open_with_env(
+        project_root,
+        cfg,
+        |var| env::var(var).ok(),
+        emit_cache_warning,
+    ) {
+        Ok(Some(opened)) => Some(Box::new(opened)),
+        Ok(None) => None,
+        Err(err) => {
+            emit_cache_warning(&format!(
+                "cache initialization failed ({err}); falling back to local packing"
+            ));
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "cache"))]
+const fn open_build_cache(
+    _project_root: &Path,
+    _cache_cfg: Option<&manifest::CacheManifestConfig>,
+) -> Option<Box<dyn pack::PackCache>> {
+    None
+}
+
+#[cfg(feature = "cache")]
+fn emit_cache_warning(message: &str) {
+    println!("cargo::warning=bevy_exto_assets: {message}");
 }
 
 fn emit_key_rerun_directive(project_root: &Path, source: &EncryptionKeySource) {

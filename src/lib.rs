@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(all(test, feature = "cache"))]
+mod cache;
 mod codec;
 mod format;
 #[cfg(test)]
