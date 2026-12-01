@@ -132,12 +132,6 @@ impl Plugin for ExtoAssetPlugin {
                 "ExtoAssetPlugin must be added before AssetPlugin when replacing the default asset source"
             );
         }
-        if cfg!(exto_external_key) && !self.config.is_encrypted() {
-            error!(
-                "bevy_exto_assets was built with encryption enabled and `embed_key = false`, \
-                 but no encryption key was provided; use `ExtoAssetPlugin::with_encryption_key(key)`"
-            );
-        }
 
         let reader = ExtoAssetReader::new(self.config.clone());
         let processed = reader.clone();
@@ -147,5 +141,14 @@ impl Plugin for ExtoAssetPlugin {
             AssetSourceBuilder::new(move || Box::new(reader.clone()))
                 .with_processed_reader(move || Box::new(processed.clone())),
         );
+    }
+
+    fn finish(&self, _app: &mut App) {
+        if cfg!(exto_external_key) && !self.config.is_encrypted() {
+            error!(
+                "bevy_exto_assets was built with encryption enabled and `embed_key = false`, \
+                 but no encryption key was provided; use `ExtoAssetPlugin::with_encryption_key(key)`"
+            );
+        }
     }
 }

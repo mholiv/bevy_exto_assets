@@ -558,6 +558,54 @@ fn write_bucket_file(
     Ok(())
 }
 
+#[cfg_attr(
+    feature = "encryption",
+    expect(
+        clippy::large_enum_variant,
+        reason = "short-lived stack wrapper for a single entry write; avoids boxing per entry"
+    )
+)]
+enum EntrySink<'a, W> {
+    Plain(&'a mut W),
+    Encrypted(ChunkEncryptWriter<'a, W>),
+}
+
+impl<'a, W: Write> EntrySink<'a, W> {
+    fn open(
+        writer: &'a mut W,
+        entry_cipher: Option<codec::EntryCipher>,
+        expected_len: u64,
+    ) -> Self {
+        match entry_cipher {
+            Some(cipher) => Self::Encrypted(ChunkEncryptWriter::new(cipher, writer, expected_len)),
+            None => Self::Plain(writer),
+        }
+    }
+
+    fn finish(self, plain_written: u64) -> io::Result<u64> {
+        match self {
+            Self::Plain(_) => Ok(plain_written),
+            Self::Encrypted(chunk_writer) => chunk_writer.finish(),
+        }
+    }
+}
+
+impl<W: Write> Write for EntrySink<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(writer) => writer.write(buf),
+            Self::Encrypted(chunk_writer) => chunk_writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(writer) => writer.flush(),
+            Self::Encrypted(chunk_writer) => chunk_writer.flush(),
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal per-entry writer threading bucket context and reusable codec handles"
@@ -574,64 +622,36 @@ fn write_entry_payload(
     writer: &mut (impl Write + Seek),
 ) -> io::Result<(u8, u64)> {
     let mut source = File::open(&entry.full_path)?;
+    let make_cipher = |flags| {
+        cipher
+            .map(|c| c.entry_cipher(index, digest, &entry.norm_path, flags, expected_len))
+            .transpose()
+    };
 
     if compress_enabled && expected_len > 0 {
-        let compressed = if let Some(cipher) = cipher {
-            let entry_cipher = cipher.entry_cipher(
-                index,
-                digest,
-                &entry.norm_path,
-                ENTRY_FLAG_COMPRESSED,
-                expected_len,
-            )?;
-            let mut chunk_writer = ChunkEncryptWriter::new(entry_cipher, writer, expected_len);
-            match compressor.compress_stream_if_smaller(
-                &mut source,
-                expected_len,
-                &mut chunk_writer,
-            )? {
-                StreamCompressOutcome::Compressed { .. } => Some(chunk_writer.finish()?),
-                StreamCompressOutcome::NotSmaller => None,
-                StreamCompressOutcome::SourceLengthMismatch => {
-                    return Err(asset_changed_err(&entry.full_path));
-                }
+        let mut sink = EntrySink::open(writer, make_cipher(ENTRY_FLAG_COMPRESSED)?, expected_len);
+        match compressor.compress_stream_if_smaller(&mut source, expected_len, &mut sink)? {
+            StreamCompressOutcome::Compressed { written } => {
+                return Ok((ENTRY_FLAG_COMPRESSED, sink.finish(written)?));
             }
-        } else {
-            match compressor.compress_stream_if_smaller(&mut source, expected_len, writer)? {
-                StreamCompressOutcome::Compressed { written } => Some(written),
-                StreamCompressOutcome::NotSmaller => None,
-                StreamCompressOutcome::SourceLengthMismatch => {
-                    return Err(asset_changed_err(&entry.full_path));
-                }
+            StreamCompressOutcome::NotSmaller => {}
+            StreamCompressOutcome::SourceLengthMismatch => {
+                return Err(asset_changed_err(&entry.full_path));
             }
-        };
-
-        if let Some(stored_len) = compressed {
-            return Ok((ENTRY_FLAG_COMPRESSED, stored_len));
         }
+        drop(sink);
         // Rewind over any aborted compressed bytes before streaming the raw fallback.
         writer.seek(SeekFrom::Start(start_offset))?;
         source.seek(SeekFrom::Start(0))?;
     }
 
     let mut reader = BufReader::new(source);
-    let stored_len = if let Some(cipher) = cipher {
-        let entry_cipher = cipher.entry_cipher(index, digest, &entry.norm_path, 0, expected_len)?;
-        let mut chunk_writer = ChunkEncryptWriter::new(entry_cipher, writer, expected_len);
-        let copied = io::copy(&mut reader, &mut chunk_writer)?;
-        if copied != expected_len {
-            return Err(asset_changed_err(&entry.full_path));
-        }
-        chunk_writer.finish()?
-    } else {
-        let copied = io::copy(&mut reader, writer)?;
-        if copied != expected_len {
-            return Err(asset_changed_err(&entry.full_path));
-        }
-        copied
-    };
-
-    Ok((0_u8, stored_len))
+    let mut sink = EntrySink::open(writer, make_cipher(0)?, expected_len);
+    let copied = io::copy(&mut reader, &mut sink)?;
+    if copied != expected_len {
+        return Err(asset_changed_err(&entry.full_path));
+    }
+    Ok((0_u8, sink.finish(copied)?))
 }
 
 fn encode_toc(entries: &[WrittenEntry<'_>]) -> io::Result<Vec<u8>> {

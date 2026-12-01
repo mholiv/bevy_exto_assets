@@ -208,38 +208,6 @@ impl EncryptionKey {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-
-    /// Encodes the key as 44-character standard Base64.
-    #[must_use]
-    pub fn to_base64(&self) -> String {
-        const ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(44);
-        let mut idx = 0;
-        while idx < 30 {
-            let b0 = self.0[idx];
-            let b1 = self.0[idx + 1];
-            let b2 = self.0[idx + 2];
-            out.push(char::from(ALPHABET[usize::from(b0 >> 2)]));
-            out.push(char::from(
-                ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
-            ));
-            out.push(char::from(
-                ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
-            ));
-            out.push(char::from(ALPHABET[usize::from(b2 & 0x3f)]));
-            idx += 3;
-        }
-        let b30 = self.0[30];
-        let b31 = self.0[31];
-        out.push(char::from(ALPHABET[usize::from(b30 >> 2)]));
-        out.push(char::from(
-            ALPHABET[usize::from(((b30 & 0x03) << 4) | (b31 >> 4))],
-        ));
-        out.push(char::from(ALPHABET[usize::from((b31 & 0x0f) << 2)]));
-        out.push('=');
-        out
-    }
 }
 
 impl fmt::Debug for EncryptionKey {
@@ -755,22 +723,21 @@ mod tests {
     }
 
     #[test]
-    fn encryption_key_base64_roundtrip_and_redacted_debug() {
+    fn encryption_key_base64_decoding_and_redacted_debug() {
         let expected_bytes: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).unwrap());
         let b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
         let key = EncryptionKey::from_base64(b64).unwrap();
         assert_eq!(key.as_bytes(), &expected_bytes);
-        assert_eq!(key.to_base64(), b64);
         assert_eq!(format!("{key:?}"), "EncryptionKey([REDACTED])");
 
         // Unpadded 43-character standard Base64 is also accepted.
         let unpadded = b64.trim_end_matches('=');
         assert_eq!(EncryptionKey::from_base64(unpadded).unwrap(), key);
 
-        // Edge bytes (0x00 and 0xff) round-trip accurately.
+        // Edge bytes (0x00 and 0xff) decode accurately.
         let all_ff = EncryptionKey::from_bytes([0xff; 32]);
         assert_eq!(
-            EncryptionKey::from_base64(&all_ff.to_base64()).unwrap(),
+            EncryptionKey::from_base64("//////////////////////////////////////////8=").unwrap(),
             all_ff
         );
 

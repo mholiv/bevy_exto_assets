@@ -3,7 +3,7 @@
 
 use std::{
     ffi::OsStr,
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -67,6 +67,31 @@ impl Default for RawManifestFields<'_> {
     }
 }
 
+/// Result of locating the source assets directory for build-time packing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetsDir {
+    /// Existing `imported_assets/Default` or `assets` directory to pack.
+    Found(PathBuf),
+    /// Neither directory exists yet.
+    Missing {
+        /// Expected `assets` path reported in build warnings.
+        default_assets: PathBuf,
+        /// Existing `imported_assets` parent to watch for a future `Default` directory.
+        imported_root: Option<PathBuf>,
+    },
+}
+
+/// Resolves Cargo's `<profile>` directory from a build script's `OUT_DIR`.
+pub fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
+    // Handles both legacy (`<profile>/build/<pkg>-<hash>/out`) and newer
+    // (`<profile>/build/<pkg>/<hash>/out`) Cargo target layouts.
+    out_dir
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
 /// Locates the consuming project root containing `Cargo.toml` from Cargo's profile output
 /// directory (`<target_dir>/[<triple>/]<profile>`), falling back to an absolute `BEVY_ASSET_ROOT`.
 pub fn find_project_root(profile_dir: &Path, asset_root: Option<&OsStr>) -> Option<PathBuf> {
@@ -84,6 +109,147 @@ pub fn find_project_root(profile_dir: &Path, asset_root: Option<&OsStr>) -> Opti
                 // paths like `.` would falsely match this crate's own `Cargo.toml`.
                 .filter(|dir| dir.is_absolute() && dir.join("Cargo.toml").is_file())
         })
+}
+
+/// Loads a 256-bit encryption key from an environment variable lookup or key file.
+///
+/// Key files may contain either 32 raw bytes or a whitespace-trimmed Base64-encoded 256-bit key.
+pub fn resolve_encryption_key_with(
+    project_root: &Path,
+    source: &EncryptionKeySource,
+    env_var: impl FnOnce(&str) -> Option<String>,
+) -> io::Result<EncryptionKey> {
+    match source {
+        EncryptionKeySource::Env(var) => {
+            let raw = env_var(var).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "encryption is enabled, but environment variable `{var}` is not set (expected a Base64-encoded 256-bit key)"
+                    ),
+                )
+            })?;
+            EncryptionKey::from_base64(raw.trim()).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid key in environment variable `{var}`: {err}"),
+                )
+            })
+        }
+        EncryptionKeySource::File(path) => {
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                project_root.join(path)
+            };
+            let bytes = fs::read(&resolved).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to read encryption_key_file {}: {err}",
+                        resolved.display()
+                    ),
+                )
+            })?;
+            if let Ok(raw_key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return Ok(EncryptionKey::from_bytes(raw_key));
+            }
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "encryption_key_file {} must contain either 32 raw bytes or a Base64-encoded 256-bit key",
+                        resolved.display()
+                    ),
+                )
+            })?;
+            EncryptionKey::from_base64(text.trim()).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid key in encryption_key_file {}: {err}",
+                        resolved.display()
+                    ),
+                )
+            })
+        }
+    }
+}
+
+/// Renders the Rust source for `baked_config.rs` and returns whether `exto_external_key` should
+/// be enabled.
+pub fn render_baked_config(config: &ExtoConfig, embed_key: bool) -> io::Result<(String, bool)> {
+    let dir = config.output_dir().to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output_dir must be valid UTF-8",
+        )
+    })?;
+
+    let compression = match config.compression() {
+        Compression::None => String::from("Compression::None"),
+        Compression::Zstd(level) => format!("Compression::Zstd({level})"),
+    };
+
+    let (encryption_key, external_key) = match config.encryption() {
+        Encryption::None => (String::from("None"), false),
+        Encryption::AesGcmSiv(key) if embed_key => {
+            // Write key bytes only into OUT_DIR (never stdout) so build logs never expose secrets.
+            let bytes = key
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:#04x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (format!("Some([{bytes}])"), false)
+        }
+        Encryption::AesGcmSiv(_) => (String::from("None"), true),
+    };
+
+    let generated = format!(
+        "const BAKED_BUCKETS: usize = {};\n\
+         const BAKED_EXTENSION: &str = {:?};\n\
+         const BAKED_DIR: &str = {:?};\n\
+         const BAKED_COMPRESSION: Compression = {compression};\n\
+         const BAKED_ENCRYPTION_KEY: Option<[u8; 32]> = {encryption_key};\n",
+        config.buckets(),
+        config.extension(),
+        dir,
+    );
+
+    Ok((generated, external_key))
+}
+
+/// Resolves the assets directory mirroring Bevy's `BEVY_ASSET_ROOT` and `imported_assets/Default`
+/// vs `assets` lookup order.
+pub fn resolve_assets_dir(project_root: &Path, asset_root_env: Option<&OsStr>) -> AssetsDir {
+    let asset_root = asset_root_env.filter(|v| !v.is_empty()).map_or_else(
+        || project_root.to_path_buf(),
+        |raw| {
+            let path = PathBuf::from(raw);
+            if path.is_absolute() {
+                path
+            } else {
+                project_root.join(path)
+            }
+        },
+    );
+
+    let imported_root = asset_root.join("imported_assets");
+    let imported = imported_root.join("Default");
+    if imported.is_dir() {
+        return AssetsDir::Found(imported);
+    }
+
+    let default_assets = asset_root.join("assets");
+    if default_assets.is_dir() {
+        return AssetsDir::Found(default_assets);
+    }
+
+    AssetsDir::Missing {
+        default_assets,
+        imported_root: imported_root.is_dir().then_some(imported_root),
+    }
 }
 
 /// Parses `bevy_exto_assets` metadata from a `Cargo.toml` string.
@@ -656,5 +822,168 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_profile_dir_handles_legacy_and_new_cargo_layouts() {
+        assert_eq!(
+            find_profile_dir(Path::new("/repo/target/debug/build/pkg-1234/out")),
+            Some(PathBuf::from("/repo/target/debug"))
+        );
+        assert_eq!(
+            find_profile_dir(Path::new(
+                "/repo/target/x86_64-unknown-linux-gnu/release/build/pkg/abcd/out"
+            )),
+            Some(PathBuf::from(
+                "/repo/target/x86_64-unknown-linux-gnu/release"
+            ))
+        );
+        assert_eq!(find_profile_dir(Path::new("/repo/target/debug")), None);
+    }
+
+    #[test]
+    fn resolve_encryption_key_supports_env_raw_and_crlf_base64_files() {
+        let base = std::env::temp_dir().join(format!(
+            "bevy_exto_assets_resolve_key_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let expected: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+        let b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+        // Env var trims surrounding whitespace/newlines and rejects missing vars.
+        let from_env = resolve_encryption_key_with(
+            &base,
+            &EncryptionKeySource::Env(String::from("GAME_KEY")),
+            |var| (var == "GAME_KEY").then(|| format!("  {b64}\r\n")),
+        )
+        .unwrap();
+        assert_eq!(from_env.as_bytes(), &expected);
+        let missing_err = resolve_encryption_key_with(
+            &base,
+            &EncryptionKeySource::Env(String::from("MISSING_KEY")),
+            |_| None,
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        // Raw 32-byte key file (including non-UTF-8 bytes) loads directly.
+        let raw_bytes = [0xff_u8; 32];
+        fs::write(base.join("raw.key"), raw_bytes).unwrap();
+        let from_raw = resolve_encryption_key_with(
+            &base,
+            &EncryptionKeySource::File(PathBuf::from("raw.key")),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(from_raw.as_bytes(), &raw_bytes);
+
+        // Base64 key file trims `\r\n`; invalid binary lengths fail with InvalidInput.
+        fs::write(base.join("b64.key"), format!("{b64}\r\n")).unwrap();
+        let from_b64 = resolve_encryption_key_with(
+            &base,
+            &EncryptionKeySource::File(PathBuf::from("b64.key")),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(from_b64.as_bytes(), &expected);
+
+        fs::write(base.join("bad.key"), [0xff_u8; 16]).unwrap();
+        let bad_err = resolve_encryption_key_with(
+            &base,
+            &EncryptionKeySource::File(PathBuf::from("bad.key")),
+            |_| None,
+        )
+        .unwrap_err();
+        assert_eq!(bad_err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_baked_config_emits_embedded_and_external_key_modes() {
+        let plain_cfg = ExtoConfig::new(4, "pak", "out")
+            .unwrap()
+            .with_compression(Compression::None)
+            .unwrap();
+        let (plain_src, plain_external) = render_baked_config(&plain_cfg, true).unwrap();
+        assert!(!plain_external);
+        assert!(plain_src.contains("const BAKED_BUCKETS: usize = 4;"));
+        assert!(plain_src.contains("const BAKED_EXTENSION: &str = \"pak\";"));
+        assert!(plain_src.contains("const BAKED_DIR: &str = \"out\";"));
+        assert!(plain_src.contains("const BAKED_COMPRESSION: Compression = Compression::None;"));
+        assert!(plain_src.contains("const BAKED_ENCRYPTION_KEY: Option<[u8; 32]> = None;"));
+
+        #[cfg(feature = "encryption")]
+        {
+            let key = EncryptionKey::from_bytes([0xab; 32]);
+            let enc_cfg = plain_cfg
+                .with_encryption(Encryption::AesGcmSiv(key))
+                .unwrap();
+
+            let (embedded_src, embedded_external) = render_baked_config(&enc_cfg, true).unwrap();
+            assert!(!embedded_external);
+            assert!(embedded_src.contains("Some([0xab, 0xab,"));
+
+            let (ext_src, ext_external) = render_baked_config(&enc_cfg, false).unwrap();
+            assert!(ext_external);
+            assert!(ext_src.contains("const BAKED_ENCRYPTION_KEY: Option<[u8; 32]> = None;"));
+            assert!(!ext_src.contains("0xab"));
+        }
+    }
+
+    #[test]
+    fn resolve_assets_dir_prefers_imported_default_over_assets_and_reports_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "bevy_exto_assets_resolve_assets_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Missing both directories reports Missing with no imported_root.
+        assert_eq!(
+            resolve_assets_dir(&base, None),
+            AssetsDir::Missing {
+                default_assets: base.join("assets"),
+                imported_root: None,
+            }
+        );
+
+        // Existing `imported_assets` without `Default` reports it as watchable.
+        let imported_root = base.join("imported_assets");
+        fs::create_dir_all(&imported_root).unwrap();
+        assert_eq!(
+            resolve_assets_dir(&base, None),
+            AssetsDir::Missing {
+                default_assets: base.join("assets"),
+                imported_root: Some(imported_root.clone()),
+            }
+        );
+
+        // `assets` is picked when `imported_assets/Default` does not exist.
+        let assets = base.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        assert_eq!(resolve_assets_dir(&base, None), AssetsDir::Found(assets));
+
+        // `imported_assets/Default` takes precedence over `assets`.
+        let imported_default = imported_root.join("Default");
+        fs::create_dir_all(&imported_default).unwrap();
+        assert_eq!(
+            resolve_assets_dir(&base, None),
+            AssetsDir::Found(imported_default)
+        );
+
+        // Relative BEVY_ASSET_ROOT resolves under project_root.
+        let sub_assets = base.join("sub/assets");
+        fs::create_dir_all(&sub_assets).unwrap();
+        assert_eq!(
+            resolve_assets_dir(&base, Some(OsStr::new("sub"))),
+            AssetsDir::Found(sub_assets)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

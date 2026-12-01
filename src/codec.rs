@@ -351,6 +351,17 @@ impl<R: Read> ZstdReader<R> {
         }
     }
 
+    /// Returns a bounded estimate of remaining uncompressed bytes for buffer preallocation.
+    #[must_use]
+    pub fn remaining_hint(&self) -> usize {
+        if self.finished {
+            return 0;
+        }
+        usize::try_from(self.expected_len.saturating_sub(self.emitted))
+            .unwrap_or(MAX_PREALLOC_CAPACITY)
+            .min(MAX_PREALLOC_CAPACITY)
+    }
+
     fn verify_eof(&mut self) -> io::Result<()> {
         let mut probe = [0_u8; 1];
         let extra = self.decoder.read(&mut probe).map_err(zstd_decode_err)?;

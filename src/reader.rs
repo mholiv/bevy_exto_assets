@@ -15,7 +15,8 @@ use std::{
 };
 
 use bevy_asset::io::{
-    AssetReader, AssetReaderError, PathStream, Reader, ReaderNotSeekableError, SeekableReader,
+    AssetReader, AssetReaderError, PathStream, Reader, ReaderNotSeekableError, STACK_FUTURE_SIZE,
+    SeekableReader, StackFuture,
 };
 use futures_lite::{AsyncRead, AsyncSeek, Stream};
 use log::error;
@@ -63,7 +64,7 @@ struct BucketIndex {
 #[derive(Debug, Clone)]
 pub struct ExtoAssetReader {
     config: ExtoConfig,
-    index: Arc<OnceLock<Result<BucketIndex, String>>>,
+    index: Arc<OnceLock<Result<BucketIndex, Arc<io::Error>>>>,
 }
 
 #[cfg(not(exto_external_key))]
@@ -118,19 +119,15 @@ impl ExtoAssetReader {
     }
 
     fn get_index(&self) -> Result<&BucketIndex, AssetReaderError> {
-        let state = self.index.get_or_init(|| {
-            load_index(&self.config).map_err(|err| {
-                error!("failed to load bevy_exto_assets bucket index: {err}");
-                err.to_string()
+        self.index
+            .get_or_init(|| {
+                load_index(&self.config).map_err(|err| {
+                    error!("failed to load bevy_exto_assets bucket index: {err}");
+                    Arc::new(err)
+                })
             })
-        });
-
-        match state {
-            Ok(index) => Ok(index),
-            Err(message) => Err(AssetReaderError::Io(Arc::new(io::Error::other(
-                message.clone(),
-            )))),
-        }
+            .as_ref()
+            .map_err(|err| AssetReaderError::Io(Arc::clone(err)))
     }
 
     fn read_entry(
@@ -257,6 +254,32 @@ enum ExtoReader {
     CompressedEncrypted(Box<codec::ZstdReader<ChunkedDecryptReader>>),
 }
 
+impl ExtoReader {
+    fn read_to_end_sync(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        match self {
+            Self::Plain(reader) => reader.read_to_end_sync(buf),
+            Self::Encrypted(reader) => reader.read_to_end_sync(buf),
+            #[cfg(feature = "compression")]
+            Self::CompressedPlain(reader) => read_zstd_to_end(reader, buf),
+            #[cfg(feature = "compression")]
+            Self::CompressedEncrypted(reader) => read_zstd_to_end(reader, buf),
+        }
+    }
+}
+
+#[cfg(feature = "compression")]
+fn read_zstd_to_end<R: Read>(
+    reader: &mut codec::ZstdReader<R>,
+    buf: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let hint = reader.remaining_hint();
+    if hint > 0 {
+        // Leave 1 spare byte so `Read::read_to_end`'s trailing EOF probe avoids a 2x realloc.
+        buf.reserve(hint.saturating_add(1));
+    }
+    reader.read_to_end(buf)
+}
+
 impl AsyncRead for ExtoReader {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -275,6 +298,13 @@ impl AsyncRead for ExtoReader {
 }
 
 impl Reader for ExtoReader {
+    fn read_to_end<'a>(
+        &'a mut self,
+        buf: &'a mut Vec<u8>,
+    ) -> StackFuture<'a, io::Result<usize>, STACK_FUTURE_SIZE> {
+        StackFuture::from(async move { self.read_to_end_sync(buf) })
+    }
+
     fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
         match self {
             Self::Plain(reader) => Ok(reader),
@@ -306,6 +336,42 @@ impl BoundedFileReader {
         let next = resolve_seek(self.pos, self.len, style)?;
         self.pos = next;
         Ok(next)
+    }
+
+    fn read_to_end_sync(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let remaining_u64 = self.len.saturating_sub(self.pos);
+        if remaining_u64 == 0 {
+            return Ok(0);
+        }
+        let remaining = usize::try_from(remaining_u64).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "asset exceeds addressable memory",
+            )
+        })?;
+        let abs = self.start.checked_add(self.pos).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "read position overflow")
+        })?;
+
+        let start_len = buf.len();
+        let new_len = start_len.checked_add(remaining).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "asset exceeds addressable memory",
+            )
+        })?;
+        buf.reserve_exact(remaining);
+        buf.resize(new_len, 0);
+        let Some(dst) = buf.get_mut(start_len..) else {
+            buf.truncate(start_len);
+            return Ok(0);
+        };
+        if let Err(err) = read_exact_at(&self.file, dst, abs) {
+            buf.truncate(start_len);
+            return Err(err);
+        }
+        self.pos = self.len;
+        Ok(remaining)
     }
 }
 
@@ -358,6 +424,13 @@ impl AsyncSeek for BoundedFileReader {
 }
 
 impl Reader for BoundedFileReader {
+    fn read_to_end<'a>(
+        &'a mut self,
+        buf: &'a mut Vec<u8>,
+    ) -> StackFuture<'a, io::Result<usize>, STACK_FUTURE_SIZE> {
+        StackFuture::from(async move { self.read_to_end_sync(buf) })
+    }
+
     fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
         Ok(self)
     }
@@ -449,6 +522,53 @@ impl ChunkedDecryptReader {
         self.pos = next;
         Ok(next)
     }
+
+    fn read_to_end_sync(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        // Always authenticate an empty entry's 16-byte tag before reporting EOF.
+        if self.plain_len == 0 {
+            if self.loaded_chunk != Some(0) {
+                self.load_chunk(0)?;
+            }
+            return Ok(0);
+        }
+        if self.pos >= self.plain_len {
+            return Ok(0);
+        }
+
+        let remaining = usize::try_from(self.plain_len - self.pos).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "asset exceeds addressable memory",
+            )
+        })?;
+        buf.reserve_exact(remaining);
+
+        let start_len = buf.len();
+        while self.pos < self.plain_len {
+            let chunk_idx = self.pos / AEAD_CHUNK_SIZE_U64;
+            if self.loaded_chunk != Some(chunk_idx) {
+                self.load_chunk(chunk_idx)?;
+            }
+
+            let chunk_offset =
+                usize::try_from(self.pos % AEAD_CHUNK_SIZE_U64).unwrap_or(usize::MAX);
+            let Some(available) = self
+                .chunk_buf
+                .get(chunk_offset..)
+                .filter(|slice| !slice.is_empty())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decrypted chunk shorter than expected",
+                ));
+            };
+            buf.extend_from_slice(available);
+            self.pos = self
+                .pos
+                .saturating_add(u64::try_from(available.len()).unwrap_or(u64::MAX));
+        }
+        Ok(buf.len() - start_len)
+    }
 }
 
 impl Read for ChunkedDecryptReader {
@@ -511,6 +631,13 @@ impl AsyncSeek for ChunkedDecryptReader {
 }
 
 impl Reader for ChunkedDecryptReader {
+    fn read_to_end<'a>(
+        &'a mut self,
+        buf: &'a mut Vec<u8>,
+    ) -> StackFuture<'a, io::Result<usize>, STACK_FUTURE_SIZE> {
+        StackFuture::from(async move { self.read_to_end_sync(buf) })
+    }
+
     fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
         Ok(self)
     }
@@ -1069,7 +1196,10 @@ mod tests {
         ENTRY_FLAG_COMPRESSED, ExtoConfig, HEADER_FLAG_ENCRYPTED, HEADER_SIZE, bucket_for_path,
         encrypted_entry_stored_len,
     };
-    use bevy_asset::io::AssetReader;
+    use bevy_asset::{
+        AsyncSeekExt,
+        io::{AssetReader, AssetReaderError, Reader},
+    };
     use futures_lite::future::block_on;
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -1195,6 +1325,30 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved, exe_buckets);
+    }
+
+    #[test]
+    fn cargo_deps_examples_and_out_fall_back_to_profile_dir() {
+        let tmp = TestDir::new("cargo_layouts");
+        let profile = tmp.0.join("target").join("debug");
+        let profile_buckets = profile.join("exto");
+        fs::create_dir_all(&profile_buckets).unwrap();
+
+        for exe_dir in [
+            profile.join("deps"),
+            profile.join("examples"),
+            profile.join("build/pkg/hash/out"),
+            profile.join("build/pkg-hash/out"),
+        ] {
+            let resolved = resolve_bucket_dir_with(Path::new("exto"), None, || Ok(exe_dir.clone()))
+                .unwrap();
+            assert_eq!(
+                resolved,
+                profile_buckets,
+                "failed for {}",
+                exe_dir.display()
+            );
+        }
     }
 
     #[test]
@@ -1515,9 +1669,95 @@ mod tests {
         }
         assert!(reader.index.get().is_none());
 
-        // Polling triggers index loading (and surfaces the missing directory error).
-        assert!(block_on(reader.is_directory(Path::new(""))).is_err());
+        // Polling triggers index loading and preserves `ErrorKind` across repeated calls.
+        for _ in 0..2 {
+            let err = block_on(reader.is_directory(Path::new(""))).unwrap_err();
+            assert!(
+                matches!(err, AssetReaderError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound),
+                "expected NotFound Io error, got {err:?}"
+            );
+        }
         assert!(reader.index.get().is_some());
+    }
+
+    #[test]
+    fn read_to_end_preallocates_exact_capacity_and_handles_seek() {
+        let tmp = TestDir::new("read_to_end_prealloc");
+        let assets = tmp.0.join("assets");
+        let out_plain = tmp.0.join("out_plain");
+        fs::create_dir_all(&assets).unwrap();
+
+        let payload = vec![0x5a_u8; 100 * 1024];
+        fs::write(assets.join("blob.bin"), &payload).unwrap();
+
+        let plain_cfg = ExtoConfig::new(1, "gamedat", &out_plain)
+            .unwrap()
+            .with_compression(crate::format::Compression::None)
+            .unwrap();
+        crate::pack(&assets, &plain_cfg).unwrap();
+        let plain_reader = ExtoAssetReader::open(plain_cfg).unwrap();
+
+        block_on(async {
+            let mut handle = plain_reader.read(Path::new("blob.bin")).await.unwrap();
+            let mut buf = Vec::new();
+            let n = handle.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(n, payload.len());
+            assert_eq!(buf.len(), payload.len());
+            assert_eq!(buf.capacity(), payload.len());
+
+            // Seekable `read_to_end` after seeking reserves only the remaining tail.
+            let mut handle = plain_reader.read(Path::new("blob.bin")).await.unwrap();
+            let seekable = handle.seekable().unwrap();
+            seekable.seek(io::SeekFrom::Start(4096)).await.unwrap();
+            let mut tail = Vec::new();
+            let n = seekable.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(n, payload.len() - 4096);
+            assert_eq!(tail.capacity(), payload.len() - 4096);
+        });
+
+        #[cfg(feature = "encryption")]
+        {
+            let out_enc = tmp.0.join("out_enc");
+            let key = crate::format::EncryptionKey::from_bytes([0x33; 32]);
+            let enc_cfg = ExtoConfig::new(1, "gamedat", &out_enc)
+                .unwrap()
+                .with_compression(crate::format::Compression::None)
+                .unwrap()
+                .with_encryption(crate::format::Encryption::AesGcmSiv(key))
+                .unwrap();
+            crate::pack(&assets, &enc_cfg).unwrap();
+            let enc_reader = ExtoAssetReader::open(enc_cfg).unwrap();
+
+            block_on(async {
+                let mut handle = enc_reader.read(Path::new("blob.bin")).await.unwrap();
+                let mut buf = Vec::new();
+                let n = handle.read_to_end(&mut buf).await.unwrap();
+                assert_eq!(n, payload.len());
+                assert_eq!(buf, payload);
+                assert_eq!(buf.capacity(), payload.len());
+            });
+        }
+
+        #[cfg(feature = "compression")]
+        {
+            let out_comp = tmp.0.join("out_comp");
+            let comp_cfg = ExtoConfig::new(1, "gamedat", &out_comp)
+                .unwrap()
+                .with_compression(crate::format::Compression::Zstd(3))
+                .unwrap();
+            crate::pack(&assets, &comp_cfg).unwrap();
+            let comp_reader = ExtoAssetReader::open(comp_cfg).unwrap();
+
+            block_on(async {
+                let mut handle = comp_reader.read(Path::new("blob.bin")).await.unwrap();
+                let mut buf = Vec::new();
+                let n = handle.read_to_end(&mut buf).await.unwrap();
+                assert_eq!(n, payload.len());
+                assert_eq!(buf, payload);
+                // Preallocation with +1 spare byte avoids the 2x realloc on std's EOF probe.
+                assert_eq!(buf.capacity(), payload.len() + 1);
+            });
+        }
     }
 
     #[test]
