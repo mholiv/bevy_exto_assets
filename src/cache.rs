@@ -850,11 +850,7 @@ mod tests {
         }
 
         fn warn(&self, message: &str) {
-            self.stats
-                .warnings
-                .lock()
-                .unwrap()
-                .push(message.to_owned());
+            self.stats.warnings.lock().unwrap().push(message.to_owned());
         }
     }
 
@@ -1078,7 +1074,8 @@ mod tests {
         };
         let opts = s3_client_options(&aws);
         assert_eq!(
-            opts.get_config_value(&ClientConfigKey::AllowHttp).as_deref(),
+            opts.get_config_value(&ClientConfigKey::AllowHttp)
+                .as_deref(),
             Some("true")
         );
         assert_eq!(opts.get_config_value(&ClientConfigKey::Timeout), None);
@@ -1546,18 +1543,16 @@ mod tests {
             cache
                 .upload_file_stream_with_chunk_size(&plain_path, None, &src, chunk_size)
                 .unwrap();
-            let got_plain = cache
-                .runtime
-                .block_on(async {
-                    cache
-                        .store
-                        .get(&plain_path)
-                        .await
-                        .unwrap()
-                        .bytes()
-                        .await
-                        .unwrap()
-                });
+            let got_plain = cache.runtime.block_on(async {
+                cache
+                    .store
+                    .get(&plain_path)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            });
             assert_eq!(got_plain.as_ref(), payload.as_slice());
 
             // Tagged compressed asset upload (1-byte tag prefix).
@@ -1570,18 +1565,16 @@ mod tests {
                     chunk_size,
                 )
                 .unwrap();
-            let got_tagged = cache
-                .runtime
-                .block_on(async {
-                    cache
-                        .store
-                        .get(&tagged_path)
-                        .await
-                        .unwrap()
-                        .bytes()
-                        .await
-                        .unwrap()
-                });
+            let got_tagged = cache.runtime.block_on(async {
+                cache
+                    .store
+                    .get(&tagged_path)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            });
             assert_eq!(got_tagged[0], ASSET_TAG_COMPRESSED);
             assert_eq!(&got_tagged[1..], payload.as_slice());
         }

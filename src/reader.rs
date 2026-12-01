@@ -1,6 +1,8 @@
 //! Runtime [`AssetReader`] that indexes bucket TOCs on demand and decrypts/decompresses single
 //! asset payloads as requested.
 
+#[cfg(unix)]
+use std::path::Component;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
@@ -349,9 +351,10 @@ impl BoundedFileReader {
                 "asset exceeds addressable memory",
             )
         })?;
-        let abs = self.start.checked_add(self.pos).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "read position overflow")
-        })?;
+        let abs = self
+            .start
+            .checked_add(self.pos)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read position overflow"))?;
 
         let start_len = buf.len();
         let new_len = start_len.checked_add(remaining).ok_or_else(|| {
@@ -729,7 +732,7 @@ fn load_index(config: &ExtoConfig) -> io::Result<BucketIndex> {
         Encryption::AesGcmSiv(key) => Some(BucketCipher::new(key)?),
     };
 
-    let dir = resolve_bucket_dir(config.output_dir())?;
+    let dir = resolve_bucket_dir(config.output_dir(), config.app_name())?;
     let buckets = (0..config.buckets().get())
         .map(|idx| {
             let path = config.bucket_path_in(&dir, idx);
@@ -745,10 +748,20 @@ fn load_index(config: &ExtoConfig) -> io::Result<BucketIndex> {
     })
 }
 
-fn resolve_bucket_dir(configured: &Path) -> io::Result<PathBuf> {
+#[cfg(unix)]
+const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
+
+fn resolve_bucket_dir(configured: &Path, app_name: Option<&Path>) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    let xdg_data_dirs = env::var_os("XDG_DATA_DIRS");
+    #[cfg(not(unix))]
+    let xdg_data_dirs: Option<std::ffi::OsString> = None;
+
     resolve_bucket_dir_with(
         configured,
+        app_name,
         env::var_os("BEVY_ASSET_ROOT").as_deref(),
+        xdg_data_dirs.as_deref(),
         || {
             let exe = env::current_exe()?;
             exe.parent().map(Path::to_path_buf).ok_or_else(|| {
@@ -763,7 +776,9 @@ fn resolve_bucket_dir(configured: &Path) -> io::Result<PathBuf> {
 
 fn resolve_bucket_dir_with(
     configured: &Path,
+    app_name: Option<&Path>,
     asset_root: Option<&OsStr>,
+    xdg_data_dirs: Option<&OsStr>,
     exe_dir_fn: impl FnOnce() -> io::Result<PathBuf>,
 ) -> io::Result<PathBuf> {
     if configured.is_absolute() {
@@ -809,7 +824,38 @@ fn resolve_bucket_dir_with(
         return Ok(candidate);
     }
 
+    #[cfg(unix)]
+    if let Some(app_name) = app_name.filter(|path| is_safe_relative_subpath(path)) {
+        let dirs_raw = xdg_data_dirs
+            .filter(|raw| !raw.is_empty())
+            .unwrap_or_else(|| OsStr::new(DEFAULT_XDG_DATA_DIRS));
+        for base in env::split_paths(dirs_raw) {
+            if !base.is_absolute() {
+                continue;
+            }
+            let candidate = base.join(app_name).join(configured);
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (app_name, xdg_data_dirs);
+
     Ok(direct)
+}
+
+#[cfg(unix)]
+fn is_safe_relative_subpath(path: &Path) -> bool {
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
 }
 
 fn read_bucket_toc(
@@ -1283,11 +1329,14 @@ mod tests {
         let override_buckets = asset_root.join("exto");
         fs::create_dir_all(&override_buckets).unwrap();
 
-        let resolved =
-            resolve_bucket_dir_with(Path::new("exto"), Some(asset_root.as_os_str()), || {
-                Err(io::Error::other("exe_dir should not be queried"))
-            })
-            .unwrap();
+        let resolved = resolve_bucket_dir_with(
+            Path::new("exto"),
+            None,
+            Some(asset_root.as_os_str()),
+            None,
+            || Err(io::Error::other("exe_dir should not be queried")),
+        )
+        .unwrap();
 
         assert_eq!(resolved, override_buckets);
     }
@@ -1301,11 +1350,14 @@ mod tests {
         let exe_buckets = exe_dir.join("exto");
         fs::create_dir_all(&exe_buckets).unwrap();
 
-        let resolved =
-            resolve_bucket_dir_with(Path::new("exto"), Some(asset_root.as_os_str()), || {
-                Ok(exe_dir.clone())
-            })
-            .unwrap();
+        let resolved = resolve_bucket_dir_with(
+            Path::new("exto"),
+            None,
+            Some(asset_root.as_os_str()),
+            None,
+            || Ok(exe_dir.clone()),
+        )
+        .unwrap();
 
         assert_eq!(resolved, exe_buckets);
     }
@@ -1319,10 +1371,11 @@ mod tests {
         let exe_buckets = exe_dir.join("src");
         fs::create_dir_all(&exe_buckets).unwrap();
 
-        let resolved = resolve_bucket_dir_with(Path::new("src"), Some(OsStr::new("")), || {
-            Ok(exe_dir.clone())
-        })
-        .unwrap();
+        let resolved =
+            resolve_bucket_dir_with(Path::new("src"), None, Some(OsStr::new("")), None, || {
+                Ok(exe_dir.clone())
+            })
+            .unwrap();
 
         assert_eq!(resolved, exe_buckets);
     }
@@ -1340,7 +1393,14 @@ mod tests {
             profile.join("build/pkg/hash/out"),
             profile.join("build/pkg-hash/out"),
         ] {
-            let resolved = resolve_bucket_dir_with(Path::new("exto"), None, || Ok(exe_dir.clone()))
+            let resolved =
+                resolve_bucket_dir_with(
+                    Path::new("exto"),
+                    None,
+                    None,
+                    None,
+                    || Ok(exe_dir.clone()),
+                )
                 .unwrap();
             assert_eq!(
                 resolved,
@@ -1349,6 +1409,118 @@ mod tests {
                 exe_dir.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_data_dirs_fallback_used_when_app_name_is_set() {
+        let tmp = TestDir::new("xdg_fallback");
+        let exe_dir = tmp.0.join("app").join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        let first_share = tmp.0.join("first_share");
+        let second_share = tmp.0.join("second_share");
+        let third_share = tmp.0.join("third_share");
+        let second_buckets = second_share.join("exofactory").join("exo_data");
+        let third_buckets = third_share.join("exofactory").join("exo_data");
+        fs::create_dir_all(&first_share).unwrap();
+        fs::create_dir_all(&second_buckets).unwrap();
+        fs::create_dir_all(&third_buckets).unwrap();
+
+        let xdg_dirs = std::env::join_paths([
+            Path::new("relative_ignored"),
+            first_share.as_path(),
+            second_share.as_path(),
+            third_share.as_path(),
+        ])
+        .unwrap();
+
+        let resolved = resolve_bucket_dir_with(
+            Path::new("exo_data"),
+            Some(Path::new("exofactory")),
+            None,
+            Some(xdg_dirs.as_os_str()),
+            || Ok(exe_dir.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(resolved, second_buckets);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exe_dir_takes_precedence_over_xdg_data_dirs() {
+        let tmp = TestDir::new("xdg_precedence");
+        let exe_dir = tmp.0.join("app").join("bin");
+        let exe_buckets = exe_dir.join("exo_data");
+        let xdg_share = tmp.0.join("share");
+        let xdg_buckets = xdg_share.join("exofactory").join("exo_data");
+        fs::create_dir_all(&exe_buckets).unwrap();
+        fs::create_dir_all(&xdg_buckets).unwrap();
+
+        let resolved = resolve_bucket_dir_with(
+            Path::new("exo_data"),
+            Some(Path::new("exofactory")),
+            None,
+            Some(xdg_share.as_os_str()),
+            || Ok(exe_dir.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(resolved, exe_buckets);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_data_dirs_ignored_without_safe_app_name() {
+        let tmp = TestDir::new("xdg_unsafe_app_name");
+        let exe_dir = tmp.0.join("app").join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        let xdg_share = tmp.0.join("share");
+        let escaped_buckets = tmp.0.join("exo_data");
+        fs::create_dir_all(xdg_share.join("exo_data")).unwrap();
+        fs::create_dir_all(&escaped_buckets).unwrap();
+
+        let abs_dir = tmp.0.join("abs_app");
+        fs::create_dir_all(abs_dir.join("exo_data")).unwrap();
+
+        for app_name in [
+            None,
+            Some(Path::new("")),
+            Some(Path::new(".")),
+            Some(Path::new("..")),
+            Some(Path::new("../..")),
+            Some(abs_dir.as_path()),
+        ] {
+            let resolved = resolve_bucket_dir_with(
+                Path::new("exo_data"),
+                app_name,
+                None,
+                Some(xdg_share.as_os_str()),
+                || Ok(exe_dir.clone()),
+            )
+            .unwrap();
+            assert_eq!(
+                resolved,
+                exe_dir.join("exo_data"),
+                "failed for {app_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_app_name_configures_plugin_and_ignores_empty() {
+        let cfg = ExtoConfig::new(1, "exodat", "exo_data")
+            .unwrap()
+            .with_app_name("exofactory");
+        assert_eq!(cfg.app_name(), Some(Path::new("exofactory")));
+
+        let plugin = crate::ExtoAssetPlugin::new(cfg.clone()).with_app_name("");
+        assert_eq!(plugin.config().app_name(), None);
+
+        let plugin = crate::ExtoAssetPlugin::new(cfg).with_app_name(Path::new("my_game"));
+        assert_eq!(plugin.config().app_name(), Some(Path::new("my_game")));
     }
 
     #[test]

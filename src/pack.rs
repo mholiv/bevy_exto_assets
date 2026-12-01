@@ -341,8 +341,7 @@ fn sync_bucket(
     let track_asset_hashes =
         cache.is_some() && matches!(config.compression(), Compression::Zstd(_));
     // shortcut: hashes source bytes per bucket on asset change; add an OUT_DIR stat cache if asset sets grow to multi-GB
-    let (digest, entry_infos) =
-        compute_bucket_digest(index, entries, config, track_asset_hashes)?;
+    let (digest, entry_infos) = compute_bucket_digest(index, entries, config, track_asset_hashes)?;
     let target_path = config.bucket_path_in(output_dir, index);
 
     if is_bucket_up_to_date(&target_path, digest, entry_count, config.is_encrypted()) {

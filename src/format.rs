@@ -330,6 +330,7 @@ pub struct ExtoConfig {
     buckets: NonZeroUsize,
     extension: String,
     output_dir: PathBuf,
+    app_name: Option<PathBuf>,
     compression: Compression,
     encryption: Encryption,
 }
@@ -370,9 +371,21 @@ impl ExtoConfig {
             buckets,
             extension,
             output_dir,
+            app_name: None,
             compression: DEFAULT_COMPRESSION,
             encryption: Encryption::None,
         })
+    }
+
+    /// Sets an application subdirectory name used when searching `$XDG_DATA_DIRS` on Unix
+    /// (`<data_dir>/<app_name>/<output_dir>`) if buckets are not found next to the executable.
+    ///
+    /// Empty, absolute, or parent-traversing (`..`) paths are ignored during XDG lookup.
+    #[must_use]
+    pub fn with_app_name(mut self, app_name: impl Into<PathBuf>) -> Self {
+        let app_name = app_name.into();
+        self.app_name = (!app_name.as_os_str().is_empty()).then_some(app_name);
+        self
     }
 
     /// Sets the compression mode for packed buckets.
@@ -414,6 +427,12 @@ impl ExtoConfig {
     #[must_use]
     pub fn output_dir(&self) -> &Path {
         &self.output_dir
+    }
+
+    /// Optional application subdirectory name used for `$XDG_DATA_DIRS` lookup on Unix.
+    #[must_use]
+    pub fn app_name(&self) -> Option<&Path> {
+        self.app_name.as_deref()
     }
 
     /// Compression mode applied when packing buckets.

@@ -9,7 +9,10 @@ mod manifest;
 mod pack;
 mod reader;
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use bevy_app::{App, Plugin};
 use bevy_asset::{
@@ -119,6 +122,14 @@ impl ExtoAssetPlugin {
             .with_encryption(Encryption::AesGcmSiv(key))
             .unwrap_or_else(|_| unreachable!("encryption feature is enabled"));
         Self { config }
+    }
+
+    /// Sets an application subdirectory name used when searching `$XDG_DATA_DIRS` on Unix
+    /// (`<data_dir>/<app_name>/<output_dir>`) if buckets are not found next to the executable.
+    #[must_use]
+    pub fn with_app_name(mut self, app_name: impl Into<PathBuf>) -> Self {
+        self.config = self.config.with_app_name(app_name);
+        self
     }
 
     /// Returns the configuration used by this plugin.
