@@ -7,6 +7,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[expect(
+    dead_code,
+    reason = "build script only uses encode/encrypt paths from shared codec module"
+)]
+#[path = "src/codec.rs"]
+mod codec;
+#[expect(
+    dead_code,
+    reason = "build script only uses a subset of shared format constants and helpers"
+)]
 #[path = "src/format.rs"]
 mod format;
 #[path = "src/manifest.rs"]
@@ -14,23 +24,28 @@ mod manifest;
 #[path = "src/pack.rs"]
 mod pack;
 
-use format::{DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR, ExtoConfig};
-use manifest::ManifestConfig;
+use format::{
+    Compression, DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR, Encryption, EncryptionKey,
+    ExtoConfig,
+};
+use manifest::{EncryptionKeySource, ManifestConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo::rustc-check-cfg=cfg(exto_external_key)");
     println!("cargo::rerun-if-env-changed=DOCS_RS");
-
-    if env::var_os("DOCS_RS").is_some() {
-        let default_config =
-            ExtoConfig::new(DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR)?;
-        emit_baked_config(&default_config)?;
-        return Ok(());
-    }
 
     let out_dir = PathBuf::from(
         env::var_os("OUT_DIR")
             .ok_or_else(|| io::Error::other("OUT_DIR environment variable is not set"))?,
     );
+
+    if env::var_os("DOCS_RS").is_some() {
+        let default_config =
+            ExtoConfig::new(DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR)?;
+        emit_baked_config(&out_dir, &default_config, true)?;
+        return Ok(());
+    }
+
     let profile_dir = find_profile_dir(&out_dir).ok_or_else(|| {
         io::Error::other(format!(
             "could not determine Cargo profile output directory from OUT_DIR: {}",
@@ -44,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let default_config =
             ExtoConfig::new(DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR)?;
-        emit_baked_config(&default_config)?;
+        emit_baked_config(&out_dir, &default_config, true)?;
         return Ok(());
     };
 
@@ -57,21 +72,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         ManifestConfig {
             config: ExtoConfig::new(DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR)?,
-            assets_dir: None,
+            encryption_key: None,
+            embed_key: true,
         }
     };
 
-    emit_baked_config(&manifest_cfg.config)?;
+    let config = match manifest_cfg.encryption_key {
+        Some(source) => {
+            let key = resolve_encryption_key(&project_root, &source)?;
+            manifest_cfg
+                .config
+                .with_encryption(Encryption::AesGcmSiv(key))?
+        }
+        None => manifest_cfg.config,
+    };
 
-    let Some(assets_dir) = resolve_assets_dir(&project_root, manifest_cfg.assets_dir.as_deref())?
-    else {
+    emit_baked_config(&out_dir, &config, manifest_cfg.embed_key)?;
+
+    let Some(assets_dir) = resolve_assets_dir(&project_root) else {
         return Ok(());
     };
 
-    let output_dir = if manifest_cfg.config.output_dir().is_absolute() {
-        manifest_cfg.config.output_dir().to_path_buf()
+    let output_dir = if config.output_dir().is_absolute() {
+        config.output_dir().to_path_buf()
     } else {
-        profile_dir.join(manifest_cfg.config.output_dir())
+        profile_dir.join(config.output_dir())
     };
 
     let (files, dirs) = pack::collect_assets(&assets_dir)?;
@@ -82,7 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo::rerun-if-changed={}", file.full_path.display());
     }
 
-    let report = pack::pack_collected(&files, &output_dir, &manifest_cfg.config)?;
+    let report = pack::pack_collected(&files, &output_dir, &config)?;
     let _ = (
         report.rebuilt_buckets.len(),
         report.skipped_buckets.len(),
@@ -93,7 +118,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn emit_baked_config(config: &ExtoConfig) -> io::Result<()> {
+fn resolve_encryption_key(
+    project_root: &Path,
+    source: &EncryptionKeySource,
+) -> io::Result<EncryptionKey> {
+    match source {
+        EncryptionKeySource::Env(var) => {
+            println!("cargo::rerun-if-env-changed={var}");
+            let raw = env::var(var).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "encryption is enabled, but environment variable `{var}` is not set (expected a Base64-encoded 256-bit key)"
+                    ),
+                )
+            })?;
+            EncryptionKey::from_base64(raw.trim()).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid key in environment variable `{var}`: {err}"),
+                )
+            })
+        }
+        EncryptionKeySource::File(path) => {
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                project_root.join(path)
+            };
+            println!("cargo::rerun-if-changed={}", resolved.display());
+            let bytes = fs::read(&resolved).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to read encryption_key_file {}: {err}",
+                        resolved.display()
+                    ),
+                )
+            })?;
+            if let Ok(raw_key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return Ok(EncryptionKey::from_bytes(raw_key));
+            }
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "encryption_key_file {} must contain either 32 raw bytes or a Base64-encoded 256-bit key",
+                        resolved.display()
+                    ),
+                )
+            })?;
+            EncryptionKey::from_base64(text.trim()).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid key in encryption_key_file {}: {err}",
+                        resolved.display()
+                    ),
+                )
+            })
+        }
+    }
+}
+
+fn emit_baked_config(out_dir: &Path, config: &ExtoConfig, embed_key: bool) -> io::Result<()> {
     let dir = config.output_dir().to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -106,7 +194,44 @@ fn emit_baked_config(config: &ExtoConfig) -> io::Result<()> {
         config.extension()
     );
     println!("cargo::rustc-env=EXTO_BAKED_DIR={dir}");
+
+    match config.compression() {
+        Compression::None => {
+            println!("cargo::rustc-env=EXTO_BAKED_COMPRESSION=none");
+        }
+        Compression::Zstd(level) => {
+            println!("cargo::rustc-env=EXTO_BAKED_COMPRESSION=zstd");
+            println!("cargo::rustc-env=EXTO_BAKED_COMPRESSION_LEVEL={level}");
+        }
+    }
+
+    let key_path = out_dir.join("exto_key.bin");
+    match config.encryption() {
+        Encryption::None => {
+            println!("cargo::rustc-env=EXTO_BAKED_ENCRYPTION=none");
+            write_if_changed(&key_path, &[])?;
+        }
+        Encryption::AesGcmSiv(key) => {
+            println!("cargo::rustc-env=EXTO_BAKED_ENCRYPTION=aes-gcm-siv");
+            if embed_key {
+                // Write raw key bytes into OUT_DIR instead of printing via `rustc-env` so build
+                // logs (including `cargo build -vv`) never expose key material.
+                write_if_changed(&key_path, key.as_bytes())?;
+            } else {
+                write_if_changed(&key_path, &[])?;
+                println!("cargo::rustc-cfg=exto_external_key");
+            }
+        }
+    }
+
     Ok(())
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    fs::write(path, bytes)
 }
 
 fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
@@ -127,36 +252,33 @@ fn find_project_root(out_dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn resolve_assets_dir(
-    project_root: &Path,
-    configured: Option<&Path>,
-) -> io::Result<Option<PathBuf>> {
-    if let Some(explicit) = configured {
-        let resolved = if explicit.is_absolute() {
-            explicit.to_path_buf()
-        } else {
-            project_root.join(explicit)
-        };
-        if resolved.is_dir() {
-            return Ok(Some(resolved));
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "configured assets_dir in Cargo.toml does not exist: {}",
-                resolved.display()
-            ),
-        ));
-    }
+fn resolve_assets_dir(project_root: &Path) -> Option<PathBuf> {
+    // Mirror Bevy's `FileAssetReader::get_base_path()` env resolution (`BEVY_ASSET_ROOT`, then
+    // consuming project root) and default folders (`imported_assets/Default`, then `assets`).
+    println!("cargo::rerun-if-env-changed=BEVY_ASSET_ROOT");
 
-    let imported = project_root.join("imported_assets").join("Default");
+    let asset_root = env::var_os("BEVY_ASSET_ROOT")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || project_root.to_path_buf(),
+            |raw| {
+                let path = PathBuf::from(raw);
+                if path.is_absolute() {
+                    path
+                } else {
+                    project_root.join(path)
+                }
+            },
+        );
+
+    let imported = asset_root.join("imported_assets").join("Default");
     if imported.is_dir() {
-        return Ok(Some(imported));
+        return Some(imported);
     }
 
-    let default_assets = project_root.join("assets");
+    let default_assets = asset_root.join("assets");
     if default_assets.is_dir() {
-        return Ok(Some(default_assets));
+        return Some(default_assets);
     }
 
     println!("cargo::rerun-if-changed={}", imported.display());
@@ -171,5 +293,5 @@ fn resolve_assets_dir(
         );
     }
 
-    Ok(None)
+    None
 }

@@ -1,11 +1,12 @@
-//! Runtime [`AssetReader`] that indexes bucket headers on demand and reads asset byte ranges.
+//! Runtime [`AssetReader`] that indexes bucket TOCs on demand and decrypts/decompresses single
+//! asset payloads as requested.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
     ffi::OsStr,
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
@@ -17,21 +18,31 @@ use bevy_asset::io::{AssetReader, AssetReaderError, PathStream, Reader, VecReade
 use futures_lite::Stream;
 use log::error;
 
-use crate::format::{
-    BucketHeader, ExtoConfig, HEADER_SIZE, bucket_for_path, normalize_asset_path,
+use crate::{
+    codec::{self, BucketCipher},
+    format::{
+        AEAD_TAG_SIZE, BucketHeader, ENTRY_FLAG_COMPRESSED, ENTRY_KNOWN_FLAGS, Encryption,
+        ExtoConfig, HEADER_SIZE, bucket_for_path, normalize_asset_path,
+    },
 };
 
+const MIN_TOC_ENTRY_BYTES: u64 = 4 + 1 + 8 + 8 + 8;
+
 #[derive(Debug, Clone, Copy)]
-struct EntryRange {
+struct EntryMeta {
+    flags: u8,
     offset: u64,
-    len: u64,
+    stored_len: u64,
+    raw_len: u64,
 }
 
 #[derive(Debug)]
 struct BucketIndex {
     bucket_paths: Vec<PathBuf>,
-    buckets: Vec<HashMap<String, EntryRange>>,
+    bucket_digests: Vec<[u8; 32]>,
+    buckets: Vec<HashMap<String, EntryMeta>>,
     dirs: HashMap<String, Vec<PathBuf>>,
+    cipher: Option<BucketCipher>,
 }
 
 /// [`AssetReader`] that loads assets on demand from packed external bucket files.
@@ -41,6 +52,7 @@ pub struct ExtoAssetReader {
     index: Arc<OnceLock<Result<BucketIndex, String>>>,
 }
 
+#[cfg(not(exto_external_key))]
 impl Default for ExtoAssetReader {
     fn default() -> Self {
         Self::from_build()
@@ -50,7 +62,7 @@ impl Default for ExtoAssetReader {
 impl ExtoAssetReader {
     /// Creates a lazy [`ExtoAssetReader`] using `config`.
     ///
-    /// Bucket headers are read and validated on first access.
+    /// Bucket headers and TOCs are read and validated on first access.
     #[must_use]
     pub fn new(config: ExtoConfig) -> Self {
         Self {
@@ -60,17 +72,21 @@ impl ExtoAssetReader {
     }
 
     /// Creates a lazy [`ExtoAssetReader`] using the settings baked at build time.
+    ///
+    /// Disabled at compile time when `embed_key = false` is set in `Cargo.toml`.
+    #[cfg(not(exto_external_key))]
     #[must_use]
     pub fn from_build() -> Self {
         Self::new(ExtoConfig::from_build())
     }
 
-    /// Eagerly opens and validates all bucket headers for `config`.
+    /// Eagerly opens and validates all bucket headers and TOCs for `config`.
     ///
     /// # Errors
     ///
     /// Returns an [`io::Error`] if the bucket directory cannot be resolved or any bucket file is
-    /// missing, truncated, or corrupt.
+    /// missing, truncated, corrupt, fails authentication, or mismatches the configured encryption
+    /// mode.
     pub fn open(config: ExtoConfig) -> io::Result<Self> {
         let index = load_index(&config)?;
         let cell = OnceLock::new();
@@ -110,7 +126,7 @@ impl ExtoAssetReader {
     ) -> Result<VecReader, AssetReaderError> {
         let index = self.get_index()?;
         let bucket_idx = bucket_for_path(normalized_path, self.config.buckets());
-        let range = index
+        let meta = index
             .buckets
             .get(bucket_idx)
             .and_then(|entries| entries.get(normalized_path))
@@ -121,8 +137,12 @@ impl ExtoAssetReader {
             .bucket_paths
             .get(bucket_idx)
             .ok_or_else(|| AssetReaderError::NotFound(requested_path.to_path_buf()))?;
+        let bucket_digest = index
+            .bucket_digests
+            .get(bucket_idx)
+            .ok_or_else(|| AssetReaderError::NotFound(requested_path.to_path_buf()))?;
 
-        let byte_len = usize::try_from(range.len).map_err(|_| {
+        let stored_len = usize::try_from(meta.stored_len).map_err(|_| {
             AssetReaderError::Io(Arc::new(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "asset payload exceeds addressable memory",
@@ -131,9 +151,28 @@ impl ExtoAssetReader {
 
         // shortcut: synchronous std::fs reads on Bevy's IoTaskPool; switch to async-fs if non-blocking I/O is needed on single-threaded runtimes
         let mut file = File::open(bucket_path)?;
-        file.seek(SeekFrom::Start(range.offset))?;
-        let mut bytes = vec![0_u8; byte_len];
-        file.read_exact(&mut bytes)?;
+        file.seek(SeekFrom::Start(meta.offset))?;
+        let mut stored = vec![0_u8; stored_len];
+        file.read_exact(&mut stored)?;
+
+        let decrypted = if let Some(cipher) = index.cipher.as_ref() {
+            cipher.decrypt_entry(
+                bucket_idx,
+                bucket_digest,
+                normalized_path,
+                meta.flags,
+                meta.raw_len,
+                &stored,
+            )?
+        } else {
+            stored
+        };
+
+        let bytes = if meta.flags & ENTRY_FLAG_COMPRESSED != 0 {
+            codec::decompress_zstd(&decrypted, meta.raw_len)?
+        } else {
+            decrypted
+        };
 
         Ok(VecReader::new(bytes))
     }
@@ -212,23 +251,32 @@ impl Stream for DirStream {
 }
 
 fn load_index(config: &ExtoConfig) -> io::Result<BucketIndex> {
+    let cipher = match config.encryption() {
+        Encryption::None => None,
+        Encryption::AesGcmSiv(key) => Some(BucketCipher::new(key)?),
+    };
+
     let dir = resolve_bucket_dir(config.output_dir())?;
     let count = config.buckets().get();
     let mut bucket_paths = Vec::with_capacity(count);
+    let mut bucket_digests = Vec::with_capacity(count);
     let mut buckets = Vec::with_capacity(count);
 
     for idx in 0..count {
         let path = config.bucket_path_in(&dir, idx);
-        let entries = read_bucket_toc(&path, idx, config.buckets())?;
+        let (digest, entries) = read_bucket_toc(&path, idx, config.buckets(), cipher.as_ref())?;
         bucket_paths.push(path);
+        bucket_digests.push(digest);
         buckets.push(entries);
     }
 
     let dirs = build_directory_index(&buckets);
     Ok(BucketIndex {
         bucket_paths,
+        bucket_digests,
         buckets,
         dirs,
+        cipher,
     })
 }
 
@@ -286,7 +334,8 @@ fn read_bucket_toc(
     path: &Path,
     expected_bucket: usize,
     total_buckets: NonZeroUsize,
-) -> io::Result<HashMap<String, EntryRange>> {
+    cipher: Option<&BucketCipher>,
+) -> io::Result<([u8; 32], HashMap<String, EntryMeta>)> {
     let file = File::open(path).map_err(|err| {
         io::Error::new(
             err.kind(),
@@ -296,17 +345,116 @@ fn read_bucket_toc(
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
 
-    let header = BucketHeader::read_from(&mut reader)?;
+    let (header, header_bytes) = BucketHeader::read_raw_from(&mut reader)?;
+    validate_bucket_encryption_mode(path, header.is_encrypted(), cipher.is_some())?;
+
+    if header.toc_offset.checked_add(header.toc_len) != Some(file_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "truncated or malformed bucket TOC bounds in {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let toc_plain = read_and_decode_toc_bytes(
+        &mut reader,
+        path,
+        header,
+        &header_bytes,
+        expected_bucket,
+        cipher,
+    )?;
+    let entries = parse_toc_entries(
+        &toc_plain,
+        path,
+        header,
+        expected_bucket,
+        total_buckets,
+    )?;
+
+    Ok((header.digest, entries))
+}
+
+fn validate_bucket_encryption_mode(
+    path: &Path,
+    bucket_encrypted: bool,
+    config_encrypted: bool,
+) -> io::Result<()> {
+    match (bucket_encrypted, config_encrypted) {
+        (true, false) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "bucket {} is encrypted, but no encryption key is configured (pass a key via ExtoAssetPlugin::with_encryption_key)",
+                path.display()
+            ),
+        )),
+        (false, true) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "bucket {} is unencrypted, but encryption is configured",
+                path.display()
+            ),
+        )),
+        (true, true) | (false, false) => Ok(()),
+    }
+}
+
+fn read_and_decode_toc_bytes(
+    reader: &mut (impl Read + Seek),
+    path: &Path,
+    header: BucketHeader,
+    header_bytes: &[u8; HEADER_SIZE],
+    expected_bucket: usize,
+    cipher: Option<&BucketCipher>,
+) -> io::Result<Vec<u8>> {
+    let toc_len = usize::try_from(header.toc_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bucket TOC exceeds addressable memory",
+        )
+    })?;
+    reader.seek(SeekFrom::Start(header.toc_offset))?;
+    let mut toc_stored = vec![0_u8; toc_len];
+    reader.read_exact(&mut toc_stored)?;
+
+    let toc_decrypted = if let Some(cipher) = cipher {
+        cipher.decrypt_toc(expected_bucket, &header.digest, header_bytes, &toc_stored)?
+    } else {
+        toc_stored
+    };
+
+    if header.is_toc_compressed() {
+        codec::decompress_zstd(&toc_decrypted, header.toc_raw_len)
+    } else {
+        if u64::try_from(toc_decrypted.len()).ok() != Some(header.toc_raw_len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bucket TOC length mismatch in {}", path.display()),
+            ));
+        }
+        Ok(toc_decrypted)
+    }
+}
+
+fn parse_toc_entries(
+    toc_plain: &[u8],
+    path: &Path,
+    header: BucketHeader,
+    expected_bucket: usize,
+    total_buckets: NonZeroUsize,
+) -> io::Result<HashMap<String, EntryMeta>> {
+    let toc_plain_len = u64::try_from(toc_plain.len()).unwrap_or(u64::MAX);
     let min_toc_bytes = u64::from(header.entry_count)
-        .checked_mul(20)
-        .and_then(|bytes| bytes.checked_add(u64::try_from(HEADER_SIZE).unwrap_or(u64::MAX)))
+        .checked_mul(MIN_TOC_ENTRY_BYTES)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("corrupt entry count in bucket {}", path.display()),
             )
         })?;
-    if min_toc_bytes > file_len {
+    if min_toc_bytes > toc_plain_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("truncated bucket TOC in {}", path.display()),
@@ -320,11 +468,19 @@ fn read_bucket_toc(
         )
     })?;
     let mut entries = HashMap::with_capacity(capacity);
+    let mut cursor = Cursor::new(toc_plain);
 
     for _ in 0..header.entry_count {
-        let (entry_path, range) =
-            read_toc_entry(&mut reader, path, file_len, expected_bucket, total_buckets)?;
-        if entries.insert(entry_path.clone(), range).is_some() {
+        let (entry_path, meta) = read_toc_entry(
+            &mut cursor,
+            path,
+            toc_plain_len,
+            header.toc_offset,
+            header.is_encrypted(),
+            expected_bucket,
+            total_buckets,
+        )?;
+        if entries.insert(entry_path.clone(), meta).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -335,14 +491,10 @@ fn read_bucket_toc(
         }
     }
 
-    let toc_end = reader.stream_position()?;
-    if entries.values().any(|range| range.offset < toc_end) {
+    if cursor.position() != toc_plain_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "entry payload overlaps header/TOC in bucket {}",
-                path.display()
-            ),
+            format!("trailing bytes in bucket TOC {}", path.display()),
         ));
     }
 
@@ -352,14 +504,58 @@ fn read_bucket_toc(
 fn read_toc_entry(
     reader: &mut impl Read,
     bucket_path: &Path,
-    file_len: u64,
+    toc_len: u64,
+    payload_end: u64,
+    encrypted: bool,
     expected_bucket: usize,
     total_buckets: NonZeroUsize,
-) -> io::Result<(String, EntryRange)> {
+) -> io::Result<(String, EntryMeta)> {
+    let entry_path = read_toc_entry_path(
+        reader,
+        bucket_path,
+        toc_len,
+        expected_bucket,
+        total_buckets,
+    )?;
+
+    let mut meta_buf = [0_u8; 25];
+    reader.read_exact(&mut meta_buf)?;
+    let flags = meta_buf[0];
+    if flags & !ENTRY_KNOWN_FLAGS != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported entry flags {flags:#04x} for {entry_path:?} in bucket {}",
+                bucket_path.display()
+            ),
+        ));
+    }
+    let offset = read_le_u64(&meta_buf[1..9]);
+    let stored_len = read_le_u64(&meta_buf[9..17]);
+    let raw_len = read_le_u64(&meta_buf[17..25]);
+
+    let meta = EntryMeta {
+        flags,
+        offset,
+        stored_len,
+        raw_len,
+    };
+    validate_entry_meta(bucket_path, &entry_path, meta, payload_end, encrypted)?;
+
+    Ok((entry_path, meta))
+}
+
+fn read_toc_entry_path(
+    reader: &mut impl Read,
+    bucket_path: &Path,
+    toc_len: u64,
+    expected_bucket: usize,
+    total_buckets: NonZeroUsize,
+) -> io::Result<String> {
     let mut len_buf = [0_u8; 4];
     reader.read_exact(&mut len_buf)?;
     let path_len = u32::from_le_bytes(len_buf);
-    if u64::from(path_len) > file_len {
+    if u64::from(path_len) > toc_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("corrupt path length in bucket {}", bucket_path.display()),
@@ -400,44 +596,70 @@ fn read_toc_entry(
         ));
     }
 
-    let mut range_buf = [0_u8; 16];
-    reader.read_exact(&mut range_buf)?;
-    let offset = u64::from_le_bytes([
-        range_buf[0],
-        range_buf[1],
-        range_buf[2],
-        range_buf[3],
-        range_buf[4],
-        range_buf[5],
-        range_buf[6],
-        range_buf[7],
-    ]);
-    let len = u64::from_le_bytes([
-        range_buf[8],
-        range_buf[9],
-        range_buf[10],
-        range_buf[11],
-        range_buf[12],
-        range_buf[13],
-        range_buf[14],
-        range_buf[15],
-    ]);
+    Ok(entry_path)
+}
 
-    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+fn validate_entry_meta(
+    bucket_path: &Path,
+    entry_path: &str,
+    meta: EntryMeta,
+    payload_end: u64,
+    encrypted: bool,
+) -> io::Result<()> {
+    let min_offset = u64::try_from(HEADER_SIZE).unwrap_or(u64::MAX);
+    if meta.offset < min_offset
+        || meta
+            .offset
+            .checked_add(meta.stored_len)
+            .is_none_or(|end| end > payload_end)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "entry {entry_path:?} extends past end of bucket {}",
+                "entry {entry_path:?} payload range is out of bounds in bucket {}",
                 bucket_path.display()
             ),
         ));
     }
 
-    Ok((entry_path, EntryRange { offset, len }))
+    if encrypted && meta.stored_len < AEAD_TAG_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "encrypted entry {entry_path:?} is shorter than AEAD tag in bucket {}",
+                bucket_path.display()
+            ),
+        ));
+    }
+
+    if meta.flags & ENTRY_FLAG_COMPRESSED == 0 {
+        let expected_stored = if encrypted {
+            meta.raw_len.checked_add(AEAD_TAG_SIZE)
+        } else {
+            Some(meta.raw_len)
+        };
+        if expected_stored != Some(meta.stored_len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "uncompressed entry {entry_path:?} length mismatch in bucket {}",
+                    bucket_path.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+const fn read_le_u64(slice: &[u8]) -> u64 {
+    let mut buf = [0_u8; 8];
+    buf.copy_from_slice(slice);
+    u64::from_le_bytes(buf)
 }
 
 fn build_directory_index(
-    buckets: &[HashMap<String, EntryRange>],
+    buckets: &[HashMap<String, EntryMeta>],
 ) -> HashMap<String, Vec<PathBuf>> {
     let mut tree: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     tree.insert(String::new(), BTreeSet::new());

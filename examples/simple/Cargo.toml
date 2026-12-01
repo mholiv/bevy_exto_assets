@@ -11,3 +11,8 @@ bevy_exto_assets = { path = "../.." }
 buckets = 4
 extension = "gamedat"
 output_dir = "game_data"
+compression = "zstd"
+compression_level = 3
+# To also enable AES-256-GCM-SIV encryption, set:
+# encryption = "aes-gcm-siv"
+# and export EXTO_ENCRYPTION_KEY="$(openssl rand -base64 32)" before running `cargo run`.

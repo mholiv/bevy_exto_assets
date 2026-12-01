@@ -1,6 +1,8 @@
-//! Shared bucket configuration, path normalization, hashing, and binary header format.
+//! Shared bucket configuration, compression/encryption types, path normalization, hashing, and
+//! binary header format.
 
 use std::{
+    fmt,
     io::{self, Read},
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -15,14 +17,294 @@ pub const DEFAULT_EXTENSION: &str = "gamedat";
 /// Default directory name where packed buckets are written and loaded from.
 pub const DEFAULT_OUTPUT_DIR: &str = "exto";
 
+/// Default Zstandard compression level (`3`).
+pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
+
+/// Minimum supported Zstandard compression level (`-131072`).
+pub const MIN_COMPRESSION_LEVEL: i32 = -131_072;
+
+/// Maximum supported Zstandard compression level (`22`).
+pub const MAX_COMPRESSION_LEVEL: i32 = 22;
+
+/// Default environment variable name read at build time when encryption is enabled without an
+/// explicit key source.
+pub const DEFAULT_ENCRYPTION_KEY_ENV: &str = "EXTO_ENCRYPTION_KEY";
+
+/// Default compression mode (`Compression::Zstd(3)` when the `compression` feature is enabled,
+/// otherwise `Compression::None`).
+#[cfg(feature = "compression")]
+pub const DEFAULT_COMPRESSION: Compression = Compression::Zstd(DEFAULT_COMPRESSION_LEVEL);
+
+/// Default compression mode (`Compression::Zstd(3)` when the `compression` feature is enabled,
+/// otherwise `Compression::None`).
+#[cfg(not(feature = "compression"))]
+pub const DEFAULT_COMPRESSION: Compression = Compression::None;
+
 /// Magic bytes identifying a packed `bevy_exto_assets` bucket file.
 pub const MAGIC: [u8; 4] = *b"EXTO";
 
 /// Current binary format version for packed bucket files.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// Fixed byte length of a serialized [`BucketHeader`] (`magic + version + digest + entry_count`).
-pub const HEADER_SIZE: usize = 44;
+/// Header flag indicating AES-256-GCM-SIV encryption is active for the TOC and all entries.
+pub const HEADER_FLAG_ENCRYPTED: u8 = 0x01;
+
+/// Header flag indicating the serialized TOC blob is Zstandard-compressed.
+pub const HEADER_FLAG_TOC_COMPRESSED: u8 = 0x02;
+
+const HEADER_KNOWN_FLAGS: u8 = HEADER_FLAG_ENCRYPTED | HEADER_FLAG_TOC_COMPRESSED;
+
+/// Entry flag indicating the entry payload is Zstandard-compressed.
+pub const ENTRY_FLAG_COMPRESSED: u8 = 0x01;
+
+/// Mask of valid entry flag bits.
+pub const ENTRY_KNOWN_FLAGS: u8 = ENTRY_FLAG_COMPRESSED;
+
+/// Byte length of the AES-256-GCM-SIV authentication tag appended to each ciphertext.
+pub const AEAD_TAG_SIZE: u64 = 16;
+
+/// Fixed byte length of a serialized [`BucketHeader`]
+/// (`magic + version + flags + reserved + digest + entry_count + toc_offset + toc_len + toc_raw_len`).
+pub const HEADER_SIZE: usize = 72;
+
+/// Compression mode applied to bucket tables of contents and asset payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    /// Store payloads without compression.
+    None,
+    /// Compress payloads with Zstandard (`structured-zstd`) at the given numeric level.
+    ///
+    /// Valid levels are [`MIN_COMPRESSION_LEVEL`]..=[`MAX_COMPRESSION_LEVEL`]. Level `0` is
+    /// normalized to [`DEFAULT_COMPRESSION_LEVEL`] (`3`).
+    Zstd(i32),
+}
+
+impl Default for Compression {
+    fn default() -> Self {
+        DEFAULT_COMPRESSION
+    }
+}
+
+impl Compression {
+    /// Validates and canonicalizes this compression setting against crate bounds and enabled
+    /// Cargo features.
+    pub(crate) fn validate(self) -> io::Result<Self> {
+        match self {
+            Self::None => Ok(Self::None),
+            Self::Zstd(level) => {
+                #[cfg(not(feature = "compression"))]
+                {
+                    let _ = level;
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "zstd compression requires the `compression` Cargo feature on bevy_exto_assets",
+                    ))
+                }
+                #[cfg(feature = "compression")]
+                {
+                    if !(MIN_COMPRESSION_LEVEL..=MAX_COMPRESSION_LEVEL).contains(&level) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "compression_level must be in {MIN_COMPRESSION_LEVEL}..={MAX_COMPRESSION_LEVEL}, got {level}"
+                            ),
+                        ));
+                    }
+                    let normalized = if level == 0 {
+                        DEFAULT_COMPRESSION_LEVEL
+                    } else {
+                        level
+                    };
+                    Ok(Self::Zstd(normalized))
+                }
+            }
+        }
+    }
+}
+
+/// 256-bit symmetric key used with AES-256-GCM-SIV bucket encryption.
+///
+/// Its [`fmt::Debug`] implementation redacts key bytes to avoid leaking secrets in logs or errors.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EncryptionKey([u8; 32]);
+
+impl EncryptionKey {
+    /// Creates an [`EncryptionKey`] from raw 32-byte key material.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Parses a standard Base64-encoded 256-bit key (44 characters with `=` padding, or 43
+    /// unpadded characters) into an [`EncryptionKey`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `encoded` is not valid canonical Base64 encoding
+    /// exactly 32 bytes. Error messages never echo the input string.
+    pub fn from_base64(encoded: &str) -> io::Result<Self> {
+        parse_base64_key_bytes(encoded.as_bytes())
+            .map(Self)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "encryption key must be valid standard Base64 encoding exactly 32 bytes",
+                )
+            })
+    }
+
+    /// Returns the raw 32-byte key material.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Encodes the key as 44-character standard Base64.
+    #[must_use]
+    pub fn to_base64(&self) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(44);
+        let mut idx = 0;
+        while idx < 30 {
+            let b0 = self.0[idx];
+            let b1 = self.0[idx + 1];
+            let b2 = self.0[idx + 2];
+            out.push(char::from(ALPHABET[usize::from(b0 >> 2)]));
+            out.push(char::from(
+                ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+            ));
+            out.push(char::from(
+                ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
+            ));
+            out.push(char::from(ALPHABET[usize::from(b2 & 0x3f)]));
+            idx += 3;
+        }
+        let b30 = self.0[30];
+        let b31 = self.0[31];
+        out.push(char::from(ALPHABET[usize::from(b30 >> 2)]));
+        out.push(char::from(
+            ALPHABET[usize::from(((b30 & 0x03) << 4) | (b31 >> 4))],
+        ));
+        out.push(char::from(ALPHABET[usize::from((b31 & 0x0f) << 2)]));
+        out.push('=');
+        out
+    }
+}
+
+impl fmt::Debug for EncryptionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EncryptionKey([REDACTED])")
+    }
+}
+
+const fn parse_base64_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
+    match raw.len() {
+        44 if raw[43] == b'=' => {}
+        43 => {}
+        _ => return None,
+    }
+
+    let mut out = [0_u8; 32];
+    let mut in_idx = 0;
+    let mut out_idx = 0;
+    while in_idx < 40 {
+        let Some(v0) = decode_base64_sextet(raw[in_idx]) else {
+            return None;
+        };
+        let Some(v1) = decode_base64_sextet(raw[in_idx + 1]) else {
+            return None;
+        };
+        let Some(v2) = decode_base64_sextet(raw[in_idx + 2]) else {
+            return None;
+        };
+        let Some(v3) = decode_base64_sextet(raw[in_idx + 3]) else {
+            return None;
+        };
+        out[out_idx] = (v0 << 2) | (v1 >> 4);
+        out[out_idx + 1] = (v1 << 4) | (v2 >> 2);
+        out[out_idx + 2] = (v2 << 6) | v3;
+        in_idx += 4;
+        out_idx += 3;
+    }
+
+    let Some(v0) = decode_base64_sextet(raw[40]) else {
+        return None;
+    };
+    let Some(v1) = decode_base64_sextet(raw[41]) else {
+        return None;
+    };
+    let Some(v2) = decode_base64_sextet(raw[42]) else {
+        return None;
+    };
+    // Reject non-canonical trailing bits in the final 6-bit symbol.
+    if v2 & 0x03 != 0 {
+        return None;
+    }
+    out[30] = (v0 << 2) | (v1 >> 4);
+    out[31] = (v1 << 4) | (v2 >> 2);
+    Some(out)
+}
+
+const fn decode_base64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Encryption mode applied to bucket tables of contents and asset payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Encryption {
+    /// Store bucket files unencrypted.
+    #[default]
+    None,
+    /// Authenticated encryption using AES-256-GCM-SIV.
+    AesGcmSiv(EncryptionKey),
+}
+
+impl Encryption {
+    /// Validates this encryption mode against enabled Cargo features.
+    #[cfg_attr(
+        feature = "encryption",
+        expect(
+            clippy::missing_const_for_fn,
+            clippy::unnecessary_wraps,
+            reason = "returns Err when the `encryption` feature is disabled"
+        )
+    )]
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::AesGcmSiv(_) => {
+                #[cfg(not(feature = "encryption"))]
+                {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "AES-GCM-SIV encryption requires the `encryption` Cargo feature on bevy_exto_assets",
+                    ))
+                }
+                #[cfg(feature = "encryption")]
+                {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Returns the active [`EncryptionKey`], if encryption is enabled.
+    #[must_use]
+    pub const fn key(&self) -> Option<&EncryptionKey> {
+        match self {
+            Self::None => None,
+            Self::AesGcmSiv(key) => Some(key),
+        }
+    }
+}
 
 /// Shared configuration controlling how assets are bucketed at build time and read at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +312,12 @@ pub struct ExtoConfig {
     buckets: NonZeroUsize,
     extension: String,
     output_dir: PathBuf,
+    compression: Compression,
+    encryption: Encryption,
 }
 
 impl ExtoConfig {
-    /// Creates a validated configuration.
+    /// Creates a validated configuration using [`DEFAULT_COMPRESSION`] and no encryption.
     ///
     /// An optional single leading `.` on `extension` is trimmed.
     ///
@@ -68,7 +352,32 @@ impl ExtoConfig {
             buckets,
             extension,
             output_dir,
+            compression: DEFAULT_COMPRESSION,
+            encryption: Encryption::None,
         })
+    }
+
+    /// Sets the compression mode for packed buckets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the compression level is out of range or the
+    /// `compression` Cargo feature is disabled.
+    pub fn with_compression(mut self, compression: Compression) -> io::Result<Self> {
+        self.compression = compression.validate()?;
+        Ok(self)
+    }
+
+    /// Sets the encryption mode for packed buckets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if encryption is requested while the `encryption`
+    /// Cargo feature is disabled.
+    pub fn with_encryption(mut self, encryption: Encryption) -> io::Result<Self> {
+        encryption.validate()?;
+        self.encryption = encryption;
+        Ok(self)
     }
 
     /// Number of buckets assets are distributed across.
@@ -87,6 +396,24 @@ impl ExtoConfig {
     #[must_use]
     pub fn output_dir(&self) -> &Path {
         &self.output_dir
+    }
+
+    /// Compression mode applied when packing buckets.
+    #[must_use]
+    pub const fn compression(&self) -> Compression {
+        self.compression
+    }
+
+    /// Encryption mode applied when packing and reading buckets.
+    #[must_use]
+    pub const fn encryption(&self) -> &Encryption {
+        &self.encryption
+    }
+
+    /// Returns `true` if bucket encryption is enabled.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.encryption.key().is_some()
     }
 
     /// Returns the path of bucket `index` inside `dir`.
@@ -162,32 +489,59 @@ pub fn bucket_for_path(normalized_path: &str, buckets: NonZeroUsize) -> usize {
     usize::try_from(value % count).unwrap_or(0)
 }
 
-/// Fixed-size header stored at the start of every bucket file.
+/// Fixed-size plaintext header stored at byte `0` of every bucket file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BucketHeader {
-    /// BLAKE3 digest over the bucket's sorted entries and payload bytes.
+    /// Bitfield combining [`HEADER_FLAG_ENCRYPTED`] and [`HEADER_FLAG_TOC_COMPRESSED`].
+    pub flags: u8,
+    /// BLAKE3 digest over bucket index, active codec settings, optional key commitment, and
+    /// sorted source entries.
     pub digest: [u8; 32],
     /// Number of entries in this bucket's table of contents.
     pub entry_count: u32,
+    /// Byte offset where the stored TOC blob starts.
+    pub toc_offset: u64,
+    /// Stored byte length of the TOC blob on disk.
+    pub toc_len: u64,
+    /// Uncompressed, unencrypted byte length of the serialized TOC.
+    pub toc_raw_len: u64,
 }
 
 impl BucketHeader {
-    /// Encodes the header into its fixed 44-byte little-endian representation.
+    /// Returns `true` if this bucket uses AES-256-GCM-SIV encryption.
+    #[must_use]
+    pub const fn is_encrypted(self) -> bool {
+        self.flags & HEADER_FLAG_ENCRYPTED != 0
+    }
+
+    /// Returns `true` if this bucket's TOC blob is Zstandard-compressed.
+    #[must_use]
+    pub const fn is_toc_compressed(self) -> bool {
+        self.flags & HEADER_FLAG_TOC_COMPRESSED != 0
+    }
+
+    /// Encodes the header into its fixed 72-byte little-endian representation.
     #[must_use]
     pub fn encode(self) -> [u8; HEADER_SIZE] {
         let mut out = [0_u8; HEADER_SIZE];
         out[0..4].copy_from_slice(&MAGIC);
         out[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out[8..40].copy_from_slice(&self.digest);
-        out[40..44].copy_from_slice(&self.entry_count.to_le_bytes());
+        out[8] = self.flags;
+        // Bytes 9..12 remain zeroed (reserved).
+        out[12..44].copy_from_slice(&self.digest);
+        out[44..48].copy_from_slice(&self.entry_count.to_le_bytes());
+        out[48..56].copy_from_slice(&self.toc_offset.to_le_bytes());
+        out[56..64].copy_from_slice(&self.toc_len.to_le_bytes());
+        out[64..72].copy_from_slice(&self.toc_raw_len.to_le_bytes());
         out
     }
 
-    /// Decodes and validates a 44-byte header slice.
+    /// Decodes and validates a 72-byte header slice.
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidData`] if the magic bytes or format version do not match.
+    /// Returns [`io::ErrorKind::InvalidData`] if magic bytes, format version, flags, reserved
+    /// bytes, or TOC bounds are invalid.
     pub fn decode(bytes: &[u8; HEADER_SIZE]) -> io::Result<Self> {
         if bytes[0..4] != MAGIC {
             return Err(io::Error::new(
@@ -202,25 +556,91 @@ impl BucketHeader {
                 format!("unsupported bucket format version {version} (expected {FORMAT_VERSION})"),
             ));
         }
+        let flags = bytes[8];
+        if flags & !HEADER_KNOWN_FLAGS != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported bucket header flags: {flags:#04x}"),
+            ));
+        }
+        if bytes[9..12] != [0, 0, 0] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-zero reserved bytes in bucket header",
+            ));
+        }
 
         let mut digest = [0_u8; 32];
-        digest.copy_from_slice(&bytes[8..40]);
-        let entry_count = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
-        Ok(Self {
+        digest.copy_from_slice(&bytes[12..44]);
+        let entry_count = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+        let toc_offset = u64::from_le_bytes([
+            bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53], bytes[54], bytes[55],
+        ]);
+        let toc_len = u64::from_le_bytes([
+            bytes[56], bytes[57], bytes[58], bytes[59], bytes[60], bytes[61], bytes[62], bytes[63],
+        ]);
+        let toc_raw_len = u64::from_le_bytes([
+            bytes[64], bytes[65], bytes[66], bytes[67], bytes[68], bytes[69], bytes[70], bytes[71],
+        ]);
+
+        let header = Self {
+            flags,
             digest,
             entry_count,
-        })
+            toc_offset,
+            toc_len,
+            toc_raw_len,
+        };
+        header.validate()?;
+        Ok(header)
     }
 
-    /// Reads and validates a [`BucketHeader`] from `reader`.
+    /// Reads and validates a [`BucketHeader`] along with its exact raw bytes from `reader`.
     ///
     /// # Errors
     ///
     /// Propagates read errors or returns [`io::ErrorKind::InvalidData`] on invalid header bytes.
-    pub fn read_from(reader: &mut impl Read) -> io::Result<Self> {
+    pub fn read_raw_from(reader: &mut impl Read) -> io::Result<(Self, [u8; HEADER_SIZE])> {
         let mut buf = [0_u8; HEADER_SIZE];
         reader.read_exact(&mut buf)?;
-        Self::decode(&buf)
+        let header = Self::decode(&buf)?;
+        Ok((header, buf))
+    }
+
+    fn validate(self) -> io::Result<()> {
+        let min_offset = u64::try_from(HEADER_SIZE).unwrap_or(u64::MAX);
+        if self.toc_offset < min_offset || self.toc_offset.checked_add(self.toc_len).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid bucket TOC offset or length",
+            ));
+        }
+        if self.entry_count == 0 && self.toc_raw_len != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty bucket has non-zero TOC raw length",
+            ));
+        }
+        if self.is_encrypted() && self.toc_len < AEAD_TAG_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encrypted bucket TOC is shorter than AEAD authentication tag",
+            ));
+        }
+        if !self.is_toc_compressed() {
+            let expected_len = if self.is_encrypted() {
+                self.toc_raw_len.checked_add(AEAD_TAG_SIZE)
+            } else {
+                Some(self.toc_raw_len)
+            };
+            if expected_len != Some(self.toc_len) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "uncompressed bucket TOC length does not match raw length",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -282,5 +702,85 @@ mod tests {
                 "bucket {idx} count {count} out of balanced range: {counts:?}"
             );
         }
+    }
+
+    #[test]
+    fn encryption_key_base64_roundtrip_and_redacted_debug() {
+        let expected_bytes: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+        let b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let key = EncryptionKey::from_base64(b64).unwrap();
+        assert_eq!(key.as_bytes(), &expected_bytes);
+        assert_eq!(key.to_base64(), b64);
+        assert_eq!(format!("{key:?}"), "EncryptionKey([REDACTED])");
+
+        // Unpadded 43-character standard Base64 is also accepted.
+        let unpadded = b64.trim_end_matches('=');
+        assert_eq!(EncryptionKey::from_base64(unpadded).unwrap(), key);
+
+        // Edge bytes (0x00 and 0xff) round-trip accurately.
+        let all_ff = EncryptionKey::from_bytes([0xff; 32]);
+        assert_eq!(
+            EncryptionKey::from_base64(&all_ff.to_base64()).unwrap(),
+            all_ff
+        );
+
+        // Wrong lengths, invalid alphabet, bad padding, and non-canonical trailing bits fail.
+        assert!(EncryptionKey::from_base64("short").is_err());
+        assert!(EncryptionKey::from_base64(&format!("{b64}A")).is_err());
+        assert!(EncryptionKey::from_base64(&format!("{unpadded}A")).is_err());
+        assert!(
+            EncryptionKey::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=").is_err()
+        );
+        assert!(
+            EncryptionKey::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh!=").is_err()
+        );
+    }
+
+    #[test]
+    fn header_encode_decode_roundtrip_and_validation() {
+        let header = BucketHeader {
+            flags: HEADER_FLAG_ENCRYPTED | HEADER_FLAG_TOC_COMPRESSED,
+            digest: [0xAB; 32],
+            entry_count: 3,
+            toc_offset: 128,
+            toc_len: 48,
+            toc_raw_len: 90,
+        };
+        let encoded = header.encode();
+        assert_eq!(BucketHeader::decode(&encoded).unwrap(), header);
+
+        // Unknown flag bit rejected.
+        let mut bad_flags = encoded;
+        bad_flags[8] = 0x80;
+        assert!(BucketHeader::decode(&bad_flags).is_err());
+
+        // Non-zero reserved byte rejected.
+        let mut bad_reserved = encoded;
+        bad_reserved[10] = 1;
+        assert!(BucketHeader::decode(&bad_reserved).is_err());
+
+        // TOC offset inside header rejected.
+        let mut bad_offset = encoded;
+        bad_offset[48..56].copy_from_slice(&16_u64.to_le_bytes());
+        assert!(BucketHeader::decode(&bad_offset).is_err());
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn compression_validation_normalizes_zero_and_checks_bounds() {
+        assert_eq!(
+            Compression::Zstd(0).validate().unwrap(),
+            Compression::Zstd(DEFAULT_COMPRESSION_LEVEL)
+        );
+        assert_eq!(
+            Compression::Zstd(MIN_COMPRESSION_LEVEL).validate().unwrap(),
+            Compression::Zstd(MIN_COMPRESSION_LEVEL)
+        );
+        assert_eq!(
+            Compression::Zstd(MAX_COMPRESSION_LEVEL).validate().unwrap(),
+            Compression::Zstd(MAX_COMPRESSION_LEVEL)
+        );
+        assert!(Compression::Zstd(MAX_COMPRESSION_LEVEL + 1).validate().is_err());
+        assert!(Compression::Zstd(MIN_COMPRESSION_LEVEL - 1).validate().is_err());
     }
 }

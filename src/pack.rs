@@ -1,15 +1,20 @@
-//! Deterministic, incremental asset bucket packer.
+//! Deterministic, incremental asset bucket packer with optional Zstandard compression and
+//! AES-256-GCM-SIV encryption.
 
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
-use crate::format::{
-    BucketHeader, ExtoConfig, HEADER_SIZE, MAGIC, bucket_filename, bucket_for_path,
-    normalize_asset_path,
+use crate::{
+    codec::{self, BucketCipher, BucketCompressor},
+    format::{
+        AEAD_TAG_SIZE, BucketHeader, Compression, ENTRY_FLAG_COMPRESSED, Encryption, ExtoConfig,
+        HEADER_FLAG_ENCRYPTED, HEADER_FLAG_TOC_COMPRESSED, HEADER_SIZE, MAGIC, bucket_filename,
+        bucket_for_path, normalize_asset_path,
+    },
 };
 
 /// Single source asset discovered under the asset root.
@@ -32,6 +37,14 @@ pub struct PackReport {
     pub removed_stale: usize,
     /// Total number of source assets packed across all buckets.
     pub total_assets: usize,
+}
+
+struct WrittenEntry<'a> {
+    norm_path: &'a str,
+    flags: u8,
+    offset: u64,
+    stored_len: u64,
+    raw_len: u64,
 }
 
 /// Recursively collects all asset files and visited directories under `assets_dir`.
@@ -93,18 +106,23 @@ fn visit_dir(
 }
 
 /// Packs all sorted `files` into `output_dir` using `config`, rebuilding only buckets whose
-/// content digest changed.
+/// content digest or codec settings changed.
 ///
 /// # Errors
 ///
 /// Propagates filesystem I/O errors or returns [`io::ErrorKind::InvalidData`] if a file changes
-/// size while being hashed/packed or exceeds format size limits.
+/// size while being hashed/packed, exceeds format size limits, or fails compression/encryption.
 pub fn pack_collected(
     files: &[SourceAsset],
     output_dir: &Path,
     config: &ExtoConfig,
 ) -> io::Result<PackReport> {
     fs::create_dir_all(output_dir)?;
+
+    let cipher = match config.encryption() {
+        Encryption::None => None,
+        Encryption::AesGcmSiv(key) => Some(BucketCipher::new(key)?),
+    };
 
     let bucket_count = config.buckets().get();
     let mut grouped: Vec<Vec<&SourceAsset>> = vec![Vec::new(); bucket_count];
@@ -116,10 +134,18 @@ pub fn pack_collected(
     }
 
     // `files` is already sorted by `norm_path`, so every bucket slice is sorted too.
+    let mut compressor: Option<BucketCompressor> = None;
     let mut rebuilt_buckets = Vec::new();
     let mut skipped_buckets = Vec::new();
     for (index, entries) in grouped.iter().enumerate() {
-        let rebuilt = sync_bucket(index, entries, output_dir, config)?;
+        let rebuilt = sync_bucket(
+            index,
+            entries,
+            output_dir,
+            config,
+            cipher.as_ref(),
+            &mut compressor,
+        )?;
         if rebuilt {
             rebuilt_buckets.push(index);
         } else {
@@ -141,6 +167,8 @@ fn sync_bucket(
     entries: &[&SourceAsset],
     output_dir: &Path,
     config: &ExtoConfig,
+    cipher: Option<&BucketCipher>,
+    compressor: &mut Option<BucketCompressor>,
 ) -> io::Result<bool> {
     let entry_count = u32::try_from(entries.len()).map_err(|_| {
         io::Error::new(
@@ -150,19 +178,67 @@ fn sync_bucket(
     })?;
 
     // shortcut: hashes source bytes per bucket on asset change; add an OUT_DIR stat cache if asset sets grow to multi-GB
-    let (digest, sizes) = compute_bucket_digest(entries)?;
+    let (digest, sizes) = compute_bucket_digest(index, entries, config)?;
     let target_path = config.bucket_path_in(output_dir, index);
 
-    if is_bucket_up_to_date(&target_path, digest, entry_count) {
+    if is_bucket_up_to_date(&target_path, digest, entry_count, config.is_encrypted()) {
         return Ok(false);
     }
 
-    write_bucket_atomic(&target_path, entries, &sizes, digest, entry_count)?;
+    let bucket_compressor = match compressor {
+        Some(existing) => existing,
+        None => compressor.insert(BucketCompressor::new(config.compression())?),
+    };
+
+    write_bucket_atomic(
+        index,
+        &target_path,
+        entries,
+        &sizes,
+        digest,
+        entry_count,
+        config,
+        bucket_compressor,
+        cipher,
+    )?;
     Ok(true)
 }
 
-fn compute_bucket_digest(entries: &[&SourceAsset]) -> io::Result<([u8; 32], Vec<u64>)> {
-    let mut hasher = blake3::Hasher::new();
+fn compute_bucket_digest(
+    index: usize,
+    entries: &[&SourceAsset],
+    config: &ExtoConfig,
+) -> io::Result<([u8; 32], Vec<u64>)> {
+    let mut hasher = blake3::Hasher::new_derive_key("bevy_exto_assets v1 bucket digest");
+    hasher.update(
+        &u64::try_from(index)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+
+    match config.compression() {
+        Compression::None => {
+            hasher.update(&[0_u8]);
+            hasher.update(&0_i32.to_le_bytes());
+        }
+        Compression::Zstd(level) => {
+            hasher.update(&[1_u8]);
+            hasher.update(&level.to_le_bytes());
+        }
+    }
+
+    match config.encryption() {
+        Encryption::None => {
+            hasher.update(&[0_u8]);
+        }
+        Encryption::AesGcmSiv(key) => {
+            hasher.update(&[1_u8]);
+            // Mixing a one-way key commitment detects key rotation and prevents offline guessing
+            // against plaintext bucket digests without ever storing key bytes in the header.
+            hasher.update(&codec::key_commitment(key));
+        }
+    }
+
     let mut sizes = Vec::with_capacity(entries.len());
     let mut buf = vec![0_u8; 64 * 1024];
 
@@ -210,53 +286,57 @@ fn compute_bucket_digest(entries: &[&SourceAsset]) -> io::Result<([u8; 32], Vec<
     Ok((*hasher.finalize().as_bytes(), sizes))
 }
 
-fn is_bucket_up_to_date(path: &Path, expected_digest: [u8; 32], expected_entries: u32) -> bool {
+fn is_bucket_up_to_date(
+    path: &Path,
+    expected_digest: [u8; 32],
+    expected_entries: u32,
+    expected_encrypted: bool,
+) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
     let Ok(meta) = file.metadata() else {
         return false;
     };
-    if meta.len() < u64::try_from(HEADER_SIZE).unwrap_or(u64::MAX) {
+    let file_len = meta.len();
+    if file_len < u64::try_from(HEADER_SIZE).unwrap_or(u64::MAX) {
         return false;
     }
-    BucketHeader::read_from(&mut file).is_ok_and(|header| {
-        header.digest == expected_digest && header.entry_count == expected_entries
+    BucketHeader::read_raw_from(&mut file).is_ok_and(|(header, _raw)| {
+        header.digest == expected_digest
+            && header.entry_count == expected_entries
+            && header.is_encrypted() == expected_encrypted
+            && header.toc_offset.checked_add(header.toc_len) == Some(file_len)
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading precomputed bucket state and reusable codec handles"
+)]
 fn write_bucket_atomic(
+    index: usize,
     target_path: &Path,
     entries: &[&SourceAsset],
     sizes: &[u64],
     digest: [u8; 32],
     entry_count: u32,
+    config: &ExtoConfig,
+    compressor: &mut BucketCompressor,
+    cipher: Option<&BucketCipher>,
 ) -> io::Result<()> {
-    let toc_len = entries.iter().try_fold(0_u64, |acc, entry| {
-        let entry_toc_len = 4_u64
-            .checked_add(u64::try_from(entry.norm_path.len()).ok()?)?
-            .checked_add(16)?;
-        acc.checked_add(entry_toc_len)
-    });
-    let toc_len = toc_len.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "bucket TOC byte length overflow")
-    })?;
-
-    let mut next_offset = u64::try_from(HEADER_SIZE)
-        .ok()
-        .and_then(|header| header.checked_add(toc_len))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bucket offset overflow"))?;
-
-    let mut offsets = Vec::with_capacity(entries.len());
-    for &size in sizes {
-        offsets.push(next_offset);
-        next_offset = next_offset
-            .checked_add(size)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bucket payload overflow"))?;
-    }
-
     let tmp_path = temp_bucket_path(target_path);
-    let write_result = write_bucket_file(&tmp_path, entries, sizes, &offsets, digest, entry_count);
+    let write_result = write_bucket_file(
+        index,
+        &tmp_path,
+        entries,
+        sizes,
+        digest,
+        entry_count,
+        config,
+        compressor,
+        cipher,
+    );
     if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -278,24 +358,177 @@ fn temp_bucket_path(target_path: &Path) -> PathBuf {
     target_path.with_file_name(file_name)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-pass writer threading bucket metadata and reusable codec handles"
+)]
 fn write_bucket_file(
+    index: usize,
     tmp_path: &Path,
     entries: &[&SourceAsset],
     sizes: &[u64],
-    offsets: &[u64],
     digest: [u8; 32],
     entry_count: u32,
+    config: &ExtoConfig,
+    compressor: &mut BucketCompressor,
+    cipher: Option<&BucketCipher>,
 ) -> io::Result<()> {
     let file = File::create(tmp_path)?;
     let mut writer = BufWriter::new(file);
 
+    // Reserve header bytes at offset 0; overwritten once final TOC offset/length are known.
+    writer.write_all(&[0_u8; HEADER_SIZE])?;
+
+    let mut current_offset = u64::try_from(HEADER_SIZE)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header size overflow"))?;
+    let mut written_entries = Vec::with_capacity(entries.len());
+    let passthrough = config.compression() == Compression::None && cipher.is_none();
+
+    for (entry, &expected_len) in entries.iter().zip(sizes) {
+        let (entry_flags, stored_len) = write_entry_payload(
+            index,
+            entry,
+            expected_len,
+            &digest,
+            passthrough,
+            compressor,
+            cipher,
+            &mut writer,
+        )?;
+
+        written_entries.push(WrittenEntry {
+            norm_path: &entry.norm_path,
+            flags: entry_flags,
+            offset: current_offset,
+            stored_len,
+            raw_len: expected_len,
+        });
+
+        current_offset = current_offset
+            .checked_add(stored_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bucket payload overflow"))?;
+    }
+
+    let toc_offset = current_offset;
+    let toc_plain = encode_toc(&written_entries)?;
+    let toc_raw_len = u64::try_from(toc_plain.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "bucket TOC byte length overflow")
+    })?;
+
+    let (toc_payload, toc_compressed) = compressor.compress_if_smaller(&toc_plain);
+    let toc_pre_len = u64::try_from(toc_payload.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "bucket TOC byte length overflow")
+    })?;
+    let toc_len = if cipher.is_some() {
+        toc_pre_len.checked_add(AEAD_TAG_SIZE).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "bucket TOC byte length overflow")
+        })?
+    } else {
+        toc_pre_len
+    };
+
+    let flags = if cipher.is_some() {
+        HEADER_FLAG_ENCRYPTED
+    } else {
+        0
+    } | if toc_compressed {
+        HEADER_FLAG_TOC_COMPRESSED
+    } else {
+        0
+    };
+
     let header = BucketHeader {
+        flags,
         digest,
         entry_count,
+        toc_offset,
+        toc_len,
+        toc_raw_len,
     };
-    writer.write_all(&header.encode())?;
+    let header_bytes = header.encode();
 
-    for ((entry, &offset), &size) in entries.iter().zip(offsets).zip(sizes) {
+    if let Some(cipher) = cipher {
+        let encrypted_toc = cipher.encrypt_toc(index, &digest, &header_bytes, &toc_payload)?;
+        if u64::try_from(encrypted_toc.len()).ok() != Some(toc_len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encrypted bucket TOC length mismatch",
+            ));
+        }
+        writer.write_all(&encrypted_toc)?;
+    } else {
+        writer.write_all(&toc_payload)?;
+    }
+
+    writer.flush()?;
+    let mut file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header_bytes)?;
+    file.flush()?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-entry writer threading bucket context and reusable codec handles"
+)]
+fn write_entry_payload(
+    index: usize,
+    entry: &SourceAsset,
+    expected_len: u64,
+    digest: &[u8; 32],
+    passthrough: bool,
+    compressor: &mut BucketCompressor,
+    cipher: Option<&BucketCipher>,
+    writer: &mut impl Write,
+) -> io::Result<(u8, u64)> {
+    if passthrough {
+        let mut reader = BufReader::new(File::open(&entry.full_path)?);
+        let copied = io::copy(&mut reader, writer)?;
+        if copied != expected_len {
+            return Err(asset_changed_err(&entry.full_path));
+        }
+        return Ok((0_u8, copied));
+    }
+
+    let raw = fs::read(&entry.full_path)?;
+    if u64::try_from(raw.len()).ok() != Some(expected_len) {
+        return Err(asset_changed_err(&entry.full_path));
+    }
+
+    let (maybe_compressed, is_compressed) = compressor.compress_if_smaller(&raw);
+    let entry_flags = if is_compressed {
+        ENTRY_FLAG_COMPRESSED
+    } else {
+        0
+    };
+
+    let stored_len = if let Some(cipher) = cipher {
+        let ciphertext = cipher.encrypt_entry(
+            index,
+            digest,
+            &entry.norm_path,
+            entry_flags,
+            expected_len,
+            &maybe_compressed,
+        )?;
+        writer.write_all(&ciphertext)?;
+        u64::try_from(ciphertext.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "encrypted payload length overflow")
+        })?
+    } else {
+        writer.write_all(&maybe_compressed)?;
+        u64::try_from(maybe_compressed.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "compressed payload length overflow")
+        })?
+    };
+
+    Ok((entry_flags, stored_len))
+}
+
+fn encode_toc(entries: &[WrittenEntry<'_>]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for entry in entries {
         let path_bytes = entry.norm_path.as_bytes();
         let path_len = u32::try_from(path_bytes.len()).map_err(|_| {
             io::Error::new(
@@ -303,28 +536,21 @@ fn write_bucket_file(
                 format!("asset path exceeds u32::MAX bytes: {}", entry.norm_path),
             )
         })?;
-        writer.write_all(&path_len.to_le_bytes())?;
-        writer.write_all(path_bytes)?;
-        writer.write_all(&offset.to_le_bytes())?;
-        writer.write_all(&size.to_le_bytes())?;
+        out.extend_from_slice(&path_len.to_le_bytes());
+        out.extend_from_slice(path_bytes);
+        out.push(entry.flags);
+        out.extend_from_slice(&entry.offset.to_le_bytes());
+        out.extend_from_slice(&entry.stored_len.to_le_bytes());
+        out.extend_from_slice(&entry.raw_len.to_le_bytes());
     }
+    Ok(out)
+}
 
-    for (entry, &expected_len) in entries.iter().zip(sizes) {
-        let mut reader = BufReader::new(File::open(&entry.full_path)?);
-        let copied = io::copy(&mut reader, &mut writer)?;
-        if copied != expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "asset changed while writing bucket: {}",
-                    entry.full_path.display()
-                ),
-            ));
-        }
-    }
-
-    writer.flush()?;
-    Ok(())
+fn asset_changed_err(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("asset changed while writing bucket: {}", path.display()),
+    )
 }
 
 fn cleanup_stale_buckets(output_dir: &Path, config: &ExtoConfig) -> io::Result<usize> {

@@ -1,37 +1,55 @@
 # Bevy External Assets
 
-A Bevy plugin that packs your `assets/` folder into deterministic external bucket files at build
-time and reads them on demand through a custom `AssetReader`.
+A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic external bucket files at build time—with optional Zstandard compression and AES-256-GCM-SIV encryption—and reads them on demand through a custom `AssetReader`.
 
-- **Shared build + runtime config** via `Cargo.toml` metadata (baked at compile time so build and
-  runtime cannot drift).
-- **Deterministic placement** spread evenly across a configurable number of buckets (`8` by
-  default).
-- **Incremental bucket rebuilds**: adding, editing, or deleting an asset only rebuilds the single
-  affected bucket.
+- **Shared build + runtime config** via `Cargo.toml` metadata.
+- **Deterministic placement** spread evenly across a configurable number of buckets.
+- **Incremental bucket rebuilds**: adding, editing, or deleting an asset only rebuilds the single affected bucket.
+- **Pure-Rust end to end**: no C compiler or FFI dependencies—compression or non rust code in any features.
 
 ## Configuration
 
-Add an optional `[package.metadata.bevy_exto_assets]` section to your crate's `Cargo.toml` (or
-`[workspace.metadata.bevy_exto_assets]` in the workspace root `Cargo.toml` for workspaces). All
-keys are optional:
+Add an optional `[package.metadata.bevy_exto_assets]` section to your crate's `Cargo.toml` (or `[workspace.metadata.bevy_exto_assets]` in the workspace root `Cargo.toml` for workspaces). All keys are optional:
 
 ```toml
 [package.metadata.bevy_exto_assets]
 buckets = 8           # number of bucket files (>= 1), default: 8
 extension = "gamedat" # bucket file extension, default: "gamedat"
 output_dir = "exto"   # relative -> <target>/<profile>/exto at build, <exe_dir>/exto at runtime
-assets_dir = "assets" # defaults to imported_assets/Default if present, else assets
+
+compression = "zstd"  # "zstd" | "none", default: "zstd"
+compression_level = 3 # zstd level (-131072..=22), default: 3
+
+encryption = "aes-gcm-siv"                 # "none" | "aes-gcm-siv", default: "none"
+encryption_key_env = "EXTO_ENCRYPTION_KEY" # Base64-encoded 256-bit key env var (default when encrypted)
+# Or load from a file instead (raw 32-byte or Base64-encoded key):
+# encryption_key_file = "secrets/asset.key"
+embed_key = true                           # true | false, default: true
 ```
 
-At build time, `bevy_exto_assets` writes `0.<ext>` .. `(buckets - 1).<ext>` into the output
-directory next to your compiled binary. When shipping your game, distribute that bucket directory
-alongside your executable.
+Generate a 256-bit Base64 key with `openssl rand -base64 32`.
+
+> **Note on encryption**: By default (`embed_key = true`), the key is compiled into the game binary so `ExtoAssetPlugin::default()` can decrypt buckets automatically at runtime. This protects asset archives against casual inspection and tampering, not a reverse engineer with access to the executable. Set `embed_key = false` to omit the key from the binary and supply it at runtime via `ExtoAssetPlugin::with_encryption_key`. This may or may not be more secure depending on how you do it. ¯\_ (ツ)_/¯
+
+At build time, `bevy_exto_assets` writes `0.<ext>` .. `(buckets - 1).<ext>` into the output directory next to your compiled binary. When shipping your game, distribute that bucket directory alongside your executable.
+
+## Cargo Features
+
+Both features are enabled by default:
+
+- `compression`: enables Zstandard compression (`structured-zstd`). When disabled, compression defaults to `"none"`.
+- `encryption`: enables AES-256-GCM-SIV encryption (`aes-gcm-siv`).
+
+To disable either dependency at both build time and runtime:
+
+```toml
+[dependencies]
+bevy_exto_assets = { version = "0.1", default-features = false, features = ["compression"] }
+```
 
 ## Usage
 
-Register `ExtoAssetPlugin::default()` before `AssetPlugin` (or `DefaultPlugins`). It automatically
-uses the settings configured in `Cargo.toml`:
+Register `ExtoAssetPlugin::default()` before `AssetPlugin` (or `DefaultPlugins`). It automatically uses the settings configured in `Cargo.toml`:
 
 ```rust
 use bevy_app::App;
@@ -40,4 +58,21 @@ use bevy_exto_assets::ExtoAssetPlugin;
 
 let mut app = App::new();
 app.add_plugins((ExtoAssetPlugin::default(), AssetPlugin::default()));
+```
+
+When `embed_key = false` is configured in `Cargo.toml`, `ExtoAssetPlugin::default()` is disabled at compile time—provide the runtime key (e.g. fetched from a server or user session) instead:
+
+```rust
+use bevy_app::App;
+use bevy_asset::AssetPlugin;
+use bevy_exto_assets::{EncryptionKey, ExtoAssetPlugin};
+
+fn build_app(key: EncryptionKey) -> std::io::Result<App> {
+    let mut app = App::new();
+    app.add_plugins((
+        ExtoAssetPlugin::with_encryption_key(key)?,
+        AssetPlugin::default(),
+    ));
+    Ok(app)
+}
 ```

@@ -3,15 +3,24 @@ name = "bevy_exto_assets"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["compression", "encryption"]
+compression = ["dep:structured-zstd"]
+encryption = ["dep:aes-gcm-siv"]
+
 [dependencies]
+aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, features = ["aes", "alloc"] }
 bevy_app = { version = "0.20", default-features = false }
 bevy_asset = { version = "0.20", default-features = false }
-blake3 = "1.8"
+blake3 = { version = "1.8", features = ["pure"] }
 futures-lite = { version = "2.6", default-features = false }
 log = "0.4"
+structured-zstd = { version = "0.4.4", optional = true, default-features = false, features = ["std", "kernel-avx2", "kernel-sve", "kernel-simd128"] }
 
 [build-dependencies]
-blake3 = "1.8"
+aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, features = ["aes", "alloc"] }
+blake3 = { version = "1.8", features = ["pure"] }
+structured-zstd = { version = "0.4.4", optional = true, default-features = false, features = ["std", "kernel-avx2", "kernel-sve", "kernel-simd128"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
