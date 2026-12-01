@@ -3,9 +3,11 @@
 
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -310,6 +312,9 @@ fn is_bucket_up_to_date(
     })
 }
 
+static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper threading precomputed bucket state and reusable codec handles"
@@ -325,10 +330,10 @@ fn write_bucket_atomic(
     compressor: &mut BucketCompressor,
     cipher: Option<&BucketCipher>,
 ) -> io::Result<()> {
-    let tmp_path = temp_bucket_path(target_path);
+    let (tmp_path, file) = create_temp_bucket_file(target_path, &NEXT_TEMP_ID)?;
     let write_result = write_bucket_file(
         index,
-        &tmp_path,
+        file,
         entries,
         sizes,
         digest,
@@ -350,10 +355,34 @@ fn write_bucket_atomic(
     Ok(())
 }
 
-fn temp_bucket_path(target_path: &Path) -> PathBuf {
+fn create_temp_bucket_file(
+    target_path: &Path,
+    counter: &AtomicUsize,
+) -> io::Result<(PathBuf, File)> {
+    let pid = process::id();
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = temp_bucket_path(target_path, pid, seq);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to create unique temporary bucket file for {}",
+            target_path.display()
+        ),
+    ))
+}
+
+fn temp_bucket_path(target_path: &Path, pid: u32, seq: usize) -> PathBuf {
     let file_name = target_path.file_name().map_or_else(
-        || ".exto.tmp".to_owned(),
-        |name| format!(".{}.tmp", name.to_string_lossy()),
+        || format!(".exto.{pid}.{seq}.tmp"),
+        |name| format!(".{}.{pid}.{seq}.tmp", name.to_string_lossy()),
     );
     target_path.with_file_name(file_name)
 }
@@ -364,7 +393,7 @@ fn temp_bucket_path(target_path: &Path) -> PathBuf {
 )]
 fn write_bucket_file(
     index: usize,
-    tmp_path: &Path,
+    file: File,
     entries: &[&SourceAsset],
     sizes: &[u64],
     digest: [u8; 32],
@@ -373,7 +402,6 @@ fn write_bucket_file(
     compressor: &mut BucketCompressor,
     cipher: Option<&BucketCipher>,
 ) -> io::Result<()> {
-    let file = File::create(tmp_path)?;
     let mut writer = BufWriter::new(file);
 
     // Reserve header bytes at offset 0; overwritten once final TOC offset/length are known.
@@ -593,4 +621,33 @@ fn has_exto_magic(path: &Path) -> bool {
     };
     let mut magic = [0_u8; 4];
     file.read_exact(&mut magic).is_ok() && magic == MAGIC
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_temp_bucket_file_skips_existing_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "bevy_exto_assets_temp_collision_{}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("0.gamedat");
+        let counter = AtomicUsize::new(0);
+        let colliding = temp_bucket_path(&target, process::id(), 0);
+        fs::write(&colliding, b"sentinel").unwrap();
+
+        let (created_path, file) = create_temp_bucket_file(&target, &counter).unwrap();
+        drop(file);
+
+        assert_ne!(created_path, colliding);
+        assert_eq!(created_path, temp_bucket_path(&target, process::id(), 1));
+        assert_eq!(fs::read(&colliding).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

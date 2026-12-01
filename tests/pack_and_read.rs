@@ -737,3 +737,55 @@ fn loads_packed_assets_through_bevy_asset_server() {
     assert_eq!(store.get(&h2).unwrap().0, "with accents");
     assert_eq!(store.get(&h3).unwrap().0, long_nested);
 }
+
+#[test]
+fn parallel_pack_into_same_output_dir_does_not_clobber_buckets() {
+    let tmp = TempDir::new("parallel_pack");
+    let assets = tmp.path().join("assets");
+    let out = tmp.path().join("packed");
+
+    let payload_a = vec![b'A'; 128 * 1024];
+    let payload_b = (0..64 * 1024_usize)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect::<Vec<_>>();
+    write_asset(&assets, "a.bin", &payload_a);
+    write_asset(&assets, "b.bin", &payload_b);
+    write_asset(&assets, "nested/c.txt", b"concurrent bucket test");
+
+    let cfg = ExtoConfig::new(2, "gamedat", &out).unwrap();
+    let worker_count = 6_usize;
+
+    for _round in 0..4 {
+        let _ = fs::remove_dir_all(&out);
+        let barrier = std::sync::Barrier::new(worker_count);
+        std::thread::scope(|scope| {
+            let handles = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        pack(&assets, &cfg)
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        });
+
+        let reader = ExtoAssetReader::new(cfg.clone());
+        assert_eq!(read_all_bytes(&reader, "a.bin"), payload_a);
+        assert_eq!(read_all_bytes(&reader, "b.bin"), payload_b);
+        assert_eq!(
+            read_all_bytes(&reader, "nested/c.txt"),
+            b"concurrent bucket test"
+        );
+
+        let leftover_temps = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+    }
+}
