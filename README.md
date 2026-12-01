@@ -59,49 +59,43 @@ allow_http_env = "AWS_ALLOW_HTTP"
 # dir_env = "EXTO_CACHE_DIR"            # relative paths resolve from project root
 ```
 
-Cache settings in `Cargo.toml` are ignored when the `cache` feature is off, so local builds can leave it disabled while CI enables `--features bevy_exto_assets/cache`. Cache errors or unset env vars emit a `cargo::warning` and fall back to local packing. Note that cached compressed assets are stored unencrypted (treat the cache store as trusted).
+Cache settings in `Cargo.toml` are ignored when the `cache` feature is off. Cache errors or unset env vars emit a `cargo::warning` and fall back to local packing.
 
 ## Cargo Features
 
 `compression` and `encryption` are enabled by default; `cache` is opt-in:
 
-- `compression`: enables Zstandard compression (`structured-zstd`). When disabled, compression defaults to `"none"`.
+- `compression`: enables zstd compression (`structured-zstd`).
 - `encryption`: enables AES-256-GCM-SIV encryption (`aes-gcm-siv`).
-- `cache`: enables build-time `localfs` / AWS S3 bucket and compressed-asset caching (`object_store` + `rustls-graviola`).
-
-To disable either dependency at both build time and runtime:
-
-```toml
-[dependencies]
-bevy_exto_assets = { version = "0.1", default-features = false, features = ["compression"] }
-```
+- `cache`: enables build-time `localfs` or s3 compatible remote cache.
+ 
 
 ## Usage
 
 Register `ExtoAssetPlugin::default()` before `AssetPlugin` (or `DefaultPlugins`). It automatically uses the settings configured in `Cargo.toml`:
 
-```rust
-use bevy_app::App;
-use bevy_asset::AssetPlugin;
+```rust,ignore
+use bevy::prelude::*;
 use bevy_exto_assets::ExtoAssetPlugin;
 
-let mut app = App::new();
-app.add_plugins((ExtoAssetPlugin::default(), AssetPlugin::default()));
+fn main() {
+    App::new()
+        .add_plugins((ExtoAssetPlugin::default(), DefaultPlugins))
+        .run();
+}
 ```
 
-When `embed_key = false` is configured in `Cargo.toml`, `ExtoAssetPlugin::default()` is disabled at compile time. Provide the runtime key (e.g. fetched from a server or user session) instead:
+When using encryption with `embed_key = false` you must provide an encryption key:
 
-```rust
-use bevy_app::App;
-use bevy_asset::AssetPlugin;
+```rust,ignore
+use bevy::prelude::*;
 use bevy_exto_assets::{EncryptionKey, ExtoAssetPlugin};
 
-fn build_app(key: EncryptionKey) -> std::io::Result<App> {
-    let mut app = App::new();
-    app.add_plugins((
-        ExtoAssetPlugin::with_encryption_key(key)?,
-        AssetPlugin::default(),
-    ));
-    Ok(app)
+fn main() {
+    let key = EncryptionKey::from_bytes([0; 32]); // load your 256-bit key at runtime
+
+    App::new()
+        .add_plugins((ExtoAssetPlugin::with_encryption_key(key), DefaultPlugins))
+        .run();
 }
 ```

@@ -40,7 +40,7 @@ impl ExtoConfig {
     ///
     /// When encryption is enabled with `embed_key = false`, [`Self::encryption`] is
     /// [`Encryption::None`] until a runtime key is attached via [`Self::with_encryption`] or
-    /// [`ExtoAssetPlugin::with_encryption_key`].
+    /// `ExtoAssetPlugin::with_encryption_key`.
     #[must_use]
     pub fn from_build() -> Self {
         // `build.rs` already validated these values before emitting baked config.
@@ -83,7 +83,7 @@ pub fn pack(assets_dir: &Path, config: &ExtoConfig) -> io::Result<PackReport> {
 /// [`ExtoAssetPlugin::default()`] automatically uses the configuration baked from `Cargo.toml`
 /// at build time so build and runtime settings stay in sync. When `embed_key = false` is set in
 /// `Cargo.toml`, [`Default`] is disabled at compile time and you must construct the plugin with
-/// [`ExtoAssetPlugin::with_encryption_key`] (or [`ExtoAssetPlugin::new`]).
+/// `ExtoAssetPlugin::with_encryption_key` (or [`ExtoAssetPlugin::new`]).
 ///
 /// ```rust
 /// use bevy_app::App;
@@ -111,13 +111,14 @@ impl ExtoAssetPlugin {
     ///
     /// Use this when `encryption = "aes-gcm-siv"` and `embed_key = false` are configured in
     /// `Cargo.toml`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::InvalidInput`] if the `encryption` Cargo feature is disabled.
-    pub fn with_encryption_key(key: EncryptionKey) -> io::Result<Self> {
-        let config = ExtoConfig::from_build().with_encryption(Encryption::AesGcmSiv(key))?;
-        Ok(Self { config })
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_encryption_key(key: EncryptionKey) -> Self {
+        // `with_encryption` only errors when the `encryption` feature is disabled.
+        let config = ExtoConfig::from_build()
+            .with_encryption(Encryption::AesGcmSiv(key))
+            .unwrap_or_else(|_| unreachable!("encryption feature is enabled"));
+        Self { config }
     }
 
     /// Returns the configuration used by this plugin.

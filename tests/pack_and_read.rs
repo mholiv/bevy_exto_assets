@@ -638,7 +638,7 @@ fn zstd_rejected_when_compression_feature_disabled() {
 #[test]
 fn plugin_with_encryption_key_uses_baked_settings_and_attaches_key() {
     let key = key_a();
-    let plugin = ExtoAssetPlugin::with_encryption_key(key.clone()).unwrap();
+    let plugin = ExtoAssetPlugin::with_encryption_key(key.clone());
     let baked = ExtoConfig::from_build();
     assert_eq!(plugin.config().buckets(), baked.buckets());
     assert_eq!(plugin.config().extension(), baked.extension());
@@ -652,11 +652,7 @@ fn plugin_with_encryption_key_uses_baked_settings_and_attaches_key() {
 fn encryption_rejected_when_encryption_feature_disabled() {
     let cfg = ExtoConfig::new(4, "gamedat", "exto").unwrap();
     let key = EncryptionKey::from_bytes([0x42; 32]);
-    assert!(
-        cfg.with_encryption(Encryption::AesGcmSiv(key.clone()))
-            .is_err()
-    );
-    assert!(ExtoAssetPlugin::with_encryption_key(key).is_err());
+    assert!(cfg.with_encryption(Encryption::AesGcmSiv(key)).is_err());
 }
 
 #[derive(Asset, TypePath, Debug)]
