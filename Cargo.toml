@@ -6,7 +6,19 @@ edition = "2024"
 [dependencies]
 bevy_app = { version = "0.20", default-features = false }
 bevy_asset = { version = "0.20", default-features = false }
+blake3 = "1.8"
+futures-lite = { version = "2.6", default-features = false }
 log = "0.4"
+
+[build-dependencies]
+blake3 = "1.8"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+bevy_ecs = { version = "0.20", default-features = false }
+bevy_reflect = { version = "0.20", default-features = false }
+futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [lints.rust]
 missing_docs = "warn"
