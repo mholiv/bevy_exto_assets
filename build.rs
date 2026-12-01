@@ -28,7 +28,7 @@ use format::{
     Compression, DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR, Encryption, EncryptionKey,
     ExtoConfig,
 };
-use manifest::{EncryptionKeySource, ManifestConfig};
+use manifest::EncryptionKeySource;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rustc-check-cfg=cfg(exto_external_key)");
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
     })?;
 
-    let Some(project_root) = find_project_root(&out_dir) else {
+    let Some(project_root) = manifest::find_project_root(&out_dir) else {
         println!(
             "cargo::warning=bevy_exto_assets could not locate project root from OUT_DIR; skipping asset packing and using default settings"
         );
@@ -66,16 +66,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_path = project_root.join("Cargo.toml");
     println!("cargo::rerun-if-changed={}", manifest_path.display());
 
-    let manifest_cfg = if manifest_path.is_file() {
-        let contents = fs::read_to_string(&manifest_path)?;
-        manifest::parse_manifest_config(&contents)?
-    } else {
-        ManifestConfig {
-            config: ExtoConfig::new(DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR)?,
-            encryption_key: None,
-            embed_key: true,
-        }
-    };
+    let contents = fs::read_to_string(&manifest_path)?;
+    let manifest_cfg = manifest::parse_manifest_config(&contents)?;
 
     let config = match manifest_cfg.encryption_key {
         Some(source) => {
@@ -240,14 +232,6 @@ fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
     out_dir
         .ancestors()
         .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-}
-
-fn find_project_root(out_dir: &Path) -> Option<PathBuf> {
-    out_dir
-        .ancestors()
-        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "target"))
         .and_then(Path::parent)
         .map(Path::to_path_buf)
 }

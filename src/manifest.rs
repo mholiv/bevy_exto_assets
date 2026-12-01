@@ -1,7 +1,10 @@
 //! `Cargo.toml` metadata parser for `[package.metadata.bevy_exto_assets]` and
 //! `[workspace.metadata.bevy_exto_assets]`.
 
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use toml_edit::{Document, Item, Table, TableLike};
 
@@ -61,6 +64,16 @@ impl Default for RawManifestFields<'_> {
             key_sources: Vec::new(),
         }
     }
+}
+
+/// Walks up from Cargo's `OUT_DIR` to locate the consuming project root containing `Cargo.toml`.
+pub fn find_project_root(out_dir: &Path) -> Option<PathBuf> {
+    out_dir
+        .ancestors()
+        .filter(|ancestor| ancestor.file_name().is_some_and(|name| name == "target"))
+        .filter_map(Path::parent)
+        .find(|parent| parent.join("Cargo.toml").is_file())
+        .map(Path::to_path_buf)
 }
 
 /// Parses `bevy_exto_assets` metadata from a `Cargo.toml` string.
@@ -570,5 +583,27 @@ mod tests {
                 "expected error for:\n{toml}"
             );
         }
+    }
+
+    #[test]
+    fn find_project_root_requires_cargo_toml_in_target_parent() {
+        let base =
+            std::env::temp_dir().join(format!("bevy_exto_assets_find_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let standard_out = repo.join("target/debug/build/bevy_exto_assets-abc/out");
+        assert_eq!(find_project_root(&standard_out), Some(repo.clone()));
+
+        let profile_target_out = repo.join("target/target/build/bevy_exto_assets-abc/out");
+        assert_eq!(find_project_root(&profile_target_out), Some(repo));
+
+        let shared_cache_out = base.join("cache/target/debug/build/bevy_exto_assets-abc/out");
+        assert_eq!(find_project_root(&shared_cache_out), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
