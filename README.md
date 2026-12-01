@@ -36,7 +36,7 @@ At build time, `bevy_exto_assets` writes `0.<ext>` .. `(buckets - 1).<ext>` into
 
 ## Build Cache (Optional)
 
-Enable the opt-in `cache` feature (default off, build-time only—never linked into your game binary) to cache packed buckets and large compressed assets (`>= 256 KiB`) across clean builds and CI runs via `localfs` or AWS S3 (or S3-compatible stores):
+Enable the opt-in `cache` feature (default off) to cache packed buckets and large compressed assets (`>= 256 KiB`) across clean builds and CI runs via `localfs` or AWS S3 (or S3-compatible stores):
 
 ```toml
 [dependencies]
