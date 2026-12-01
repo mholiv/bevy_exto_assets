@@ -1,6 +1,6 @@
 # Bevy External Assets
 
-A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic external bucket files at build time—with optional Zstandard compression and AES-256-GCM-SIV encryption—and reads them on demand through a custom `AssetReader`.
+A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic external bucket files at build time, with optional Zstandard compression and AES-256-GCM-SIV encryption, and reads them on demand through a custom `AssetReader`.
 
 - **Shared build + runtime config** via `Cargo.toml` metadata.
 - **Deterministic placement** spread evenly across a configurable number of buckets.
@@ -89,7 +89,7 @@ let mut app = App::new();
 app.add_plugins((ExtoAssetPlugin::default(), AssetPlugin::default()));
 ```
 
-When `embed_key = false` is configured in `Cargo.toml`, `ExtoAssetPlugin::default()` is disabled at compile time—provide the runtime key (e.g. fetched from a server or user session) instead:
+When `embed_key = false` is configured in `Cargo.toml`, `ExtoAssetPlugin::default()` is disabled at compile time. Provide the runtime key (e.g. fetched from a server or user session) instead:
 
 ```rust
 use bevy_app::App;
