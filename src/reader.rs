@@ -281,22 +281,35 @@ fn load_index(config: &ExtoConfig) -> io::Result<BucketIndex> {
 }
 
 fn resolve_bucket_dir(configured: &Path) -> io::Result<PathBuf> {
+    resolve_bucket_dir_with(configured, env::var_os("BEVY_ASSET_ROOT").as_deref(), || {
+        let exe = env::current_exe()?;
+        exe.parent().map(Path::to_path_buf).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "could not determine executable directory",
+            )
+        })
+    })
+}
+
+fn resolve_bucket_dir_with(
+    configured: &Path,
+    asset_root: Option<&OsStr>,
+    exe_dir_fn: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
     if configured.is_absolute() {
         return Ok(configured.to_path_buf());
     }
 
-    if let Some(root) = env::var_os("BEVY_ASSET_ROOT") {
-        return Ok(PathBuf::from(root).join(configured));
+    if let Some(candidate) = asset_root
+        .filter(|root| !root.is_empty())
+        .map(|root| PathBuf::from(root).join(configured))
+        && candidate.is_dir()
+    {
+        return Ok(candidate);
     }
 
-    let exe = env::current_exe()?;
-    let exe_dir = exe.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "could not determine executable directory",
-        )
-    })?;
-
+    let exe_dir = exe_dir_fn()?;
     let direct = exe_dir.join(configured);
     if direct.is_dir() {
         return Ok(direct);
@@ -697,4 +710,90 @@ fn is_excluded_from_dir_listing(norm_path: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("meta"));
     let is_hidden = norm_path.split('/').any(|seg| seg.starts_with('.'));
     is_meta || is_hidden
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::OsStr,
+        fs, io,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::resolve_bucket_dir_with;
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "bevy_exto_assets_reader_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn asset_root_override_used_when_bucket_dir_exists() {
+        let tmp = TestDir::new("override_exists");
+        let asset_root = tmp.0.join("custom_root");
+        let override_buckets = asset_root.join("exto");
+        fs::create_dir_all(&override_buckets).unwrap();
+
+        let resolved =
+            resolve_bucket_dir_with(Path::new("exto"), Some(asset_root.as_os_str()), || {
+                Err(io::Error::other("exe_dir should not be queried"))
+            })
+            .unwrap();
+
+        assert_eq!(resolved, override_buckets);
+    }
+
+    #[test]
+    fn missing_asset_root_bucket_dir_falls_through_to_exe_dir() {
+        let tmp = TestDir::new("missing_override");
+        let asset_root = tmp.0.join("crates").join("game");
+        fs::create_dir_all(asset_root.join("assets")).unwrap();
+        let exe_dir = tmp.0.join("target").join("debug");
+        let exe_buckets = exe_dir.join("exto");
+        fs::create_dir_all(&exe_buckets).unwrap();
+
+        let resolved =
+            resolve_bucket_dir_with(Path::new("exto"), Some(asset_root.as_os_str()), || {
+                Ok(exe_dir.clone())
+            })
+            .unwrap();
+
+        assert_eq!(resolved, exe_buckets);
+    }
+
+    #[test]
+    fn empty_asset_root_is_ignored() {
+        let tmp = TestDir::new("empty_root");
+        let exe_dir = tmp.0.join("target").join("debug");
+        // Use a relative name ("src") that exists in the workspace root so an unfiltered empty
+        // BEVY_ASSET_ROOT would match `Path::new("src").is_dir()` instead of falling through.
+        let exe_buckets = exe_dir.join("src");
+        fs::create_dir_all(&exe_buckets).unwrap();
+
+        let resolved = resolve_bucket_dir_with(Path::new("src"), Some(OsStr::new("")), || {
+            Ok(exe_dir.clone())
+        })
+        .unwrap();
+
+        assert_eq!(resolved, exe_buckets);
+    }
 }
