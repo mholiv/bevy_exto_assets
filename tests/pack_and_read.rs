@@ -585,7 +585,12 @@ fn encryption_hides_paths_and_payloads_and_rejects_tampering_or_wrong_key() {
     fs::write(&secret_bucket_path, &tampered).unwrap();
 
     let reader = ExtoAssetReader::open(cfg).unwrap();
-    assert!(block_on(reader.read(Path::new(secret_path))).is_err());
+    block_on(async {
+        let mut handle = reader.read(Path::new(secret_path)).await.unwrap();
+        let mut out = Vec::new();
+        assert!(handle.read_to_end(&mut out).await.is_err());
+        assert_eq!(out, b"");
+    });
 }
 
 #[test]
@@ -793,4 +798,192 @@ fn parallel_pack_into_same_output_dir_does_not_clobber_buckets() {
             .count();
         assert_eq!(leftover_temps, 0);
     }
+}
+
+fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            // SplitMix64 step produces incompressible deterministic bytes.
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            u8::try_from((z ^ (z >> 31)) & 0xff).unwrap()
+        })
+        .collect()
+}
+
+fn verify_multi_chunk_streaming(cfg: ExtoConfig, assets: &Path, expect_compressed: bool) {
+    let exact_one_chunk = pseudo_random_bytes(64 * 1024, 1);
+    let exact_two_chunks = pseudo_random_bytes(128 * 1024, 2);
+    let multi_chunk_noise = pseudo_random_bytes(150 * 1024 + 17, 3);
+    // 80 KiB noise + 80 KiB repetition: shrinks well below 160 KiB while compressed stream > 64 KiB.
+    let mut multi_chunk_mixed = pseudo_random_bytes(80 * 1024, 4);
+    multi_chunk_mixed.extend_from_slice(&b"EXTO_CHUNK_TEST_".repeat(5 * 1024));
+
+    write_asset(assets, "exact_64k.bin", &exact_one_chunk);
+    write_asset(assets, "exact_128k.bin", &exact_two_chunks);
+    write_asset(assets, "noise_150k.bin", &multi_chunk_noise);
+    write_asset(assets, "mixed_160k.bin", &multi_chunk_mixed);
+
+    pack(assets, &cfg).unwrap();
+    let reader = ExtoAssetReader::open(cfg).unwrap();
+
+    assert_eq!(read_all_bytes(&reader, "exact_64k.bin"), exact_one_chunk);
+    assert_eq!(read_all_bytes(&reader, "exact_128k.bin"), exact_two_chunks);
+    assert_eq!(read_all_bytes(&reader, "noise_150k.bin"), multi_chunk_noise);
+    assert_eq!(read_all_bytes(&reader, "mixed_160k.bin"), multi_chunk_mixed);
+
+    block_on(async {
+        // Cross-chunk random seeking on an uncompressed multi-chunk entry (plain or encrypted).
+        let mut handle = reader.read(Path::new("noise_150k.bin")).await.unwrap();
+        let seekable = handle.seekable().unwrap();
+
+        // Jump straight into chunk 2 (past 128 KiB), then back into chunk 0, then SeekFrom::End.
+        seekable.seek(SeekFrom::Start(135_000)).await.unwrap();
+        let mut slice = Vec::new();
+        seekable.read_to_end(&mut slice).await.unwrap();
+        assert_eq!(slice, multi_chunk_noise[135_000..]);
+
+        seekable.seek(SeekFrom::Start(65_530)).await.unwrap();
+        let mut across_boundary = Vec::new();
+        seekable.read_to_end(&mut across_boundary).await.unwrap();
+        assert_eq!(across_boundary, multi_chunk_noise[65_530..]);
+
+        seekable.seek(SeekFrom::End(-32)).await.unwrap();
+        let mut tail = Vec::new();
+        seekable.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, multi_chunk_noise[multi_chunk_noise.len() - 32..]);
+
+        // Seeking past EOF yields 0 bytes.
+        seekable.seek(SeekFrom::Start(500_000)).await.unwrap();
+        let mut past_eof = Vec::new();
+        seekable.read_to_end(&mut past_eof).await.unwrap();
+        assert_eq!(past_eof, b"");
+
+        // Compressed streams are intentionally non-seekable; uncompressed remain seekable.
+        let mut mixed = reader.read(Path::new("mixed_160k.bin")).await.unwrap();
+        assert_eq!(mixed.seekable().is_ok(), !expect_compressed);
+    });
+}
+
+#[test]
+fn streaming_multi_chunk_roundtrip_and_cross_chunk_seek_across_modes() {
+    let tmp_plain = TempDir::new("stream_plain");
+    let cfg_plain = ExtoConfig::new(2, "gamedat", tmp_plain.path().join("out"))
+        .unwrap()
+        .with_compression(Compression::None)
+        .unwrap();
+    verify_multi_chunk_streaming(cfg_plain, &tmp_plain.path().join("assets"), false);
+
+    #[cfg(feature = "compression")]
+    {
+        let tmp_zstd = TempDir::new("stream_zstd");
+        let cfg_zstd = ExtoConfig::new(2, "gamedat", tmp_zstd.path().join("out"))
+            .unwrap()
+            .with_compression(Compression::Zstd(3))
+            .unwrap();
+        verify_multi_chunk_streaming(cfg_zstd, &tmp_zstd.path().join("assets"), true);
+    }
+
+    #[cfg(feature = "encryption")]
+    {
+        let tmp_enc = TempDir::new("stream_enc");
+        let cfg_enc = ExtoConfig::new(2, "gamedat", tmp_enc.path().join("out"))
+            .unwrap()
+            .with_compression(Compression::None)
+            .unwrap()
+            .with_encryption(Encryption::AesGcmSiv(key_a()))
+            .unwrap();
+        verify_multi_chunk_streaming(cfg_enc, &tmp_enc.path().join("assets"), false);
+    }
+
+    #[cfg(all(feature = "compression", feature = "encryption"))]
+    {
+        let tmp_both = TempDir::new("stream_both");
+        let cfg_both = ExtoConfig::new(2, "gamedat", tmp_both.path().join("out"))
+            .unwrap()
+            .with_compression(Compression::Zstd(3))
+            .unwrap()
+            .with_encryption(Encryption::AesGcmSiv(key_a()))
+            .unwrap();
+        verify_multi_chunk_streaming(cfg_both, &tmp_both.path().join("assets"), true);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_chunks_reject_mid_stream_tampering_swapping_and_empty_tampering() {
+    const HEADER_LEN: usize = 72;
+    const CHUNK_STORED: usize = 64 * 1024 + 16;
+
+    // Single bucket makes payload offsets deterministic (`HEADER_LEN` for the sole asset).
+    let tmp = TempDir::new("chunk_tamper");
+    let assets = tmp.path().join("assets");
+    let out = tmp.path().join("out");
+    let data = pseudo_random_bytes(140 * 1024, 99);
+    write_asset(&assets, "big.bin", &data);
+
+    let cfg = ExtoConfig::new(1, "gamedat", &out)
+        .unwrap()
+        .with_compression(Compression::None)
+        .unwrap()
+        .with_encryption(Encryption::AesGcmSiv(key_a()))
+        .unwrap();
+    pack(&assets, &cfg).unwrap();
+
+    let bucket_path = out.join("0.gamedat");
+    let orig = fs::read(&bucket_path).unwrap();
+
+    // 1. Flip a byte in chunk 1: reading past chunk 0 fails authentication.
+    let mut mid_tampered = orig.clone();
+    mid_tampered[HEADER_LEN + CHUNK_STORED + 5] ^= 0x01;
+    fs::write(&bucket_path, &mid_tampered).unwrap();
+    let reader = ExtoAssetReader::open(cfg.clone()).unwrap();
+    block_on(async {
+        let mut handle = reader.read(Path::new("big.bin")).await.unwrap();
+        let mut out_buf = Vec::new();
+        assert!(handle.read_to_end(&mut out_buf).await.is_err());
+        // Chunk 0 authenticated cleanly; tampered chunk 1 must never be appended.
+        assert_eq!(out_buf.len(), 64 * 1024);
+    });
+
+    // 2. Swap chunk 0 and chunk 1: fails chunk-index AAD authentication on the first chunk.
+    let mut swapped = orig;
+    let chunk0 = swapped[HEADER_LEN..HEADER_LEN + CHUNK_STORED].to_vec();
+    let chunk1 = swapped[HEADER_LEN + CHUNK_STORED..HEADER_LEN + 2 * CHUNK_STORED].to_vec();
+    swapped[HEADER_LEN..HEADER_LEN + CHUNK_STORED].copy_from_slice(&chunk1);
+    swapped[HEADER_LEN + CHUNK_STORED..HEADER_LEN + 2 * CHUNK_STORED].copy_from_slice(&chunk0);
+    fs::write(&bucket_path, &swapped).unwrap();
+    let reader = ExtoAssetReader::open(cfg).unwrap();
+    block_on(async {
+        let mut handle = reader.read(Path::new("big.bin")).await.unwrap();
+        let mut out_buf = Vec::new();
+        assert!(handle.read_to_end(&mut out_buf).await.is_err());
+        assert_eq!(out_buf, b"");
+    });
+
+    // 3. Flip a byte in an empty encrypted entry's 16-byte tag: fails authentication on read.
+    let empty_assets = tmp.path().join("empty_assets");
+    let empty_out = tmp.path().join("empty_out");
+    write_asset(&empty_assets, "zero.bin", b"");
+    let empty_cfg = ExtoConfig::new(1, "gamedat", &empty_out)
+        .unwrap()
+        .with_compression(Compression::None)
+        .unwrap()
+        .with_encryption(Encryption::AesGcmSiv(key_a()))
+        .unwrap();
+    pack(&empty_assets, &empty_cfg).unwrap();
+    let empty_bucket = empty_out.join("0.gamedat");
+    let mut empty_tampered = fs::read(&empty_bucket).unwrap();
+    empty_tampered[HEADER_LEN] ^= 0x80;
+    fs::write(&empty_bucket, &empty_tampered).unwrap();
+
+    let empty_reader = ExtoAssetReader::open(empty_cfg).unwrap();
+    block_on(async {
+        let mut handle = empty_reader.read(Path::new("zero.bin")).await.unwrap();
+        let mut out_buf = Vec::new();
+        assert!(handle.read_to_end(&mut out_buf).await.is_err());
+    });
 }

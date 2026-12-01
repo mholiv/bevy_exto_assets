@@ -5,6 +5,7 @@ A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic exte
 - **Shared build + runtime config** via `Cargo.toml` metadata.
 - **Deterministic placement** spread evenly across a configurable number of buckets.
 - **Incremental bucket rebuilds**: adding, editing, or deleting an asset only rebuilds the single affected bucket.
+- **Streaming low-memory I/O**: packs and reads assets incrementally with bounded buffers (64 KiB encrypted chunks and streaming zstd), avoiding full-file intermediate copies.
 - **Pure-Rust end to end**: no C compiler or FFI dependencies—compression or non rust code in any features.
 
 ## Configuration

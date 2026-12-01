@@ -14,19 +14,23 @@ use std::{
     task::{Context, Poll},
 };
 
-use bevy_asset::io::{AssetReader, AssetReaderError, PathStream, Reader, VecReader};
-use futures_lite::Stream;
+use bevy_asset::io::{
+    AssetReader, AssetReaderError, PathStream, Reader, ReaderNotSeekableError, SeekableReader,
+};
+use futures_lite::{AsyncRead, AsyncSeek, Stream};
 use log::error;
 
 use crate::{
-    codec::{self, BucketCipher},
+    codec::{self, BucketCipher, EntryCipher},
     format::{
-        AEAD_TAG_SIZE, BucketHeader, ENTRY_FLAG_COMPRESSED, ENTRY_KNOWN_FLAGS, Encryption,
-        ExtoConfig, HEADER_SIZE, bucket_for_path, normalize_asset_path,
+        AEAD_CHUNK_SIZE, AEAD_CHUNK_SIZE_U64, AEAD_CHUNK_STORED_SIZE, AEAD_TAG_SIZE, BucketHeader,
+        ENTRY_FLAG_COMPRESSED, ENTRY_KNOWN_FLAGS, Encryption, ExtoConfig, HEADER_SIZE,
+        bucket_for_path, encrypted_entry_layout, encrypted_entry_stored_len, normalize_asset_path,
     },
 };
 
 const MIN_TOC_ENTRY_BYTES: u64 = 4 + 1 + 8 + 8 + 8;
+const AEAD_CHUNK_BUF_CAP: usize = AEAD_CHUNK_SIZE + 16;
 
 #[derive(Debug, Clone, Copy)]
 struct EntryMeta {
@@ -123,7 +127,7 @@ impl ExtoAssetReader {
         &self,
         normalized_path: &str,
         requested_path: &Path,
-    ) -> Result<VecReader, AssetReaderError> {
+    ) -> Result<ExtoReader, AssetReaderError> {
         let index = self.get_index()?;
         let bucket_idx = bucket_for_path(normalized_path, self.config.buckets());
         let meta = index
@@ -142,49 +146,54 @@ impl ExtoAssetReader {
             .get(bucket_idx)
             .ok_or_else(|| AssetReaderError::NotFound(requested_path.to_path_buf()))?;
 
-        let stored_len = usize::try_from(meta.stored_len).map_err(|_| {
-            AssetReaderError::Io(Arc::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "asset payload exceeds addressable memory",
-            )))
-        })?;
+        let compressed = meta.flags & ENTRY_FLAG_COMPRESSED != 0;
+        #[cfg(not(feature = "compression"))]
+        if compressed {
+            return Err(AssetReaderError::Io(Arc::new(
+                codec::compression_disabled_err(),
+            )));
+        }
 
         // shortcut: synchronous std::fs reads on Bevy's IoTaskPool; switch to async-fs if non-blocking I/O is needed on single-threaded runtimes
-        let mut file = File::open(bucket_path)?;
-        file.seek(SeekFrom::Start(meta.offset))?;
-        let mut stored = vec![0_u8; stored_len];
-        file.read_exact(&mut stored)?;
+        let file = File::open(bucket_path)?;
 
-        let decrypted = if let Some(cipher) = index.cipher.as_ref() {
-            cipher.decrypt_entry(
+        if let Some(cipher) = index.cipher.as_ref() {
+            let entry_cipher = cipher.entry_cipher(
                 bucket_idx,
                 bucket_digest,
                 normalized_path,
                 meta.flags,
                 meta.raw_len,
-                &stored,
-            )?
+            )?;
+            let decrypted =
+                ChunkedDecryptReader::new(file, entry_cipher, meta.offset, meta.stored_len)?;
+            #[cfg(feature = "compression")]
+            if compressed {
+                return Ok(ExtoReader::CompressedEncrypted(Box::new(
+                    codec::ZstdReader::new(decrypted, meta.raw_len),
+                )));
+            }
+            Ok(ExtoReader::Encrypted(Box::new(decrypted)))
         } else {
-            stored
-        };
-
-        let bytes = if meta.flags & ENTRY_FLAG_COMPRESSED != 0 {
-            codec::decompress_zstd(&decrypted, meta.raw_len)?
-        } else {
-            decrypted
-        };
-
-        Ok(VecReader::new(bytes))
+            let plain = BoundedFileReader::new(file, meta.offset, meta.stored_len)?;
+            #[cfg(feature = "compression")]
+            if compressed {
+                return Ok(ExtoReader::CompressedPlain(Box::new(
+                    codec::ZstdReader::new(plain, meta.raw_len),
+                )));
+            }
+            Ok(ExtoReader::Plain(plain))
+        }
     }
 
-    fn read_sync(&self, path: &Path) -> Result<VecReader, AssetReaderError> {
+    fn read_sync(&self, path: &Path) -> Result<ExtoReader, AssetReaderError> {
         let norm = normalize_asset_path(path)
             .filter(|p| !p.is_empty())
             .ok_or_else(|| AssetReaderError::NotFound(path.to_path_buf()))?;
         self.read_entry(&norm, path)
     }
 
-    fn read_meta_sync(&self, path: &Path) -> Result<VecReader, AssetReaderError> {
+    fn read_meta_sync(&self, path: &Path) -> Result<ExtoReader, AssetReaderError> {
         let norm = normalize_asset_path(path)
             .filter(|p| !p.is_empty())
             .ok_or_else(|| AssetReaderError::NotFound(path.to_path_buf()))?;
@@ -210,33 +219,314 @@ impl ExtoAssetReader {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "defer disk I/O and index loading until the returned Future is polled"
+)]
 impl AssetReader for ExtoAssetReader {
-    fn read<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> impl Future<Output = Result<impl Reader + 'a, AssetReaderError>> {
-        std::future::ready(self.read_sync(path))
+    async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+        self.read_sync(path)
     }
 
-    fn read_meta<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> impl Future<Output = Result<impl Reader + 'a, AssetReaderError>> {
-        std::future::ready(self.read_meta_sync(path))
+    async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+        self.read_meta_sync(path)
     }
 
-    fn read_directory<'a>(
+    async fn read_directory<'a>(
         &'a self,
         path: &'a Path,
-    ) -> impl Future<Output = Result<Box<PathStream>, AssetReaderError>> {
-        std::future::ready(self.read_directory_sync(path))
+    ) -> Result<Box<PathStream>, AssetReaderError> {
+        self.read_directory_sync(path)
     }
 
-    fn is_directory<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> impl Future<Output = Result<bool, AssetReaderError>> {
-        std::future::ready(self.is_directory_sync(path))
+    async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
+        self.is_directory_sync(path)
+    }
+}
+
+enum ExtoReader {
+    Plain(BoundedFileReader),
+    Encrypted(Box<ChunkedDecryptReader>),
+    #[cfg(feature = "compression")]
+    CompressedPlain(Box<codec::ZstdReader<BoundedFileReader>>),
+    #[cfg(feature = "compression")]
+    CompressedEncrypted(Box<codec::ZstdReader<ChunkedDecryptReader>>),
+}
+
+impl AsyncRead for ExtoReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(match self.get_mut() {
+            Self::Plain(reader) => reader.read(buf),
+            Self::Encrypted(reader) => reader.read(buf),
+            #[cfg(feature = "compression")]
+            Self::CompressedPlain(reader) => reader.read(buf),
+            #[cfg(feature = "compression")]
+            Self::CompressedEncrypted(reader) => reader.read(buf),
+        })
+    }
+}
+
+impl Reader for ExtoReader {
+    fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
+        match self {
+            Self::Plain(reader) => Ok(reader),
+            Self::Encrypted(reader) => Ok(reader.as_mut()),
+            #[cfg(feature = "compression")]
+            Self::CompressedPlain(_) | Self::CompressedEncrypted(_) => Err(ReaderNotSeekableError),
+        }
+    }
+}
+
+struct BoundedFileReader {
+    file: File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl BoundedFileReader {
+    fn new(mut file: File, start: u64, len: u64) -> io::Result<Self> {
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            file,
+            start,
+            len,
+            pos: 0,
+        })
+    }
+
+    fn seek_pos(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next = resolve_seek(self.pos, self.len, style)?;
+        if next <= self.len {
+            let abs = self.start.checked_add(next).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "seek position overflow")
+            })?;
+            self.file.seek(SeekFrom::Start(abs))?;
+        }
+        self.pos = next;
+        Ok(next)
+    }
+}
+
+impl Read for BoundedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = usize::try_from(remaining).map_or(buf.len(), |rem| buf.len().min(rem));
+        let Some(dst) = buf.get_mut(..max_read) else {
+            return Ok(0);
+        };
+        let n = self.file.read(dst)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "bucket file truncated while reading asset",
+            ));
+        }
+        self.pos = self
+            .pos
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+}
+
+impl AsyncRead for BoundedFileReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.get_mut().read(buf))
+    }
+}
+
+impl AsyncSeek for BoundedFileReader {
+    fn poll_seek(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        pos: SeekFrom,
+    ) -> Poll<io::Result<u64>> {
+        Poll::Ready(self.get_mut().seek_pos(pos))
+    }
+}
+
+impl Reader for BoundedFileReader {
+    fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
+        Ok(self)
+    }
+}
+
+struct ChunkedDecryptReader {
+    file: File,
+    cipher: EntryCipher,
+    start: u64,
+    stored_len: u64,
+    plain_len: u64,
+    chunk_count: u64,
+    pos: u64,
+    loaded_chunk: Option<u64>,
+    chunk_buf: Vec<u8>,
+}
+
+impl ChunkedDecryptReader {
+    fn new(file: File, cipher: EntryCipher, start: u64, stored_len: u64) -> io::Result<Self> {
+        let (chunk_count, plain_len) = encrypted_entry_layout(stored_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encrypted entry has invalid chunk framing",
+            )
+        })?;
+        let initial_cap = usize::try_from(stored_len)
+            .unwrap_or(AEAD_CHUNK_BUF_CAP)
+            .min(AEAD_CHUNK_BUF_CAP);
+        Ok(Self {
+            file,
+            cipher,
+            start,
+            stored_len,
+            plain_len,
+            chunk_count,
+            pos: 0,
+            loaded_chunk: None,
+            chunk_buf: Vec::with_capacity(initial_cap),
+        })
+    }
+
+    fn load_chunk(&mut self, chunk_idx: u64) -> io::Result<()> {
+        // Clear cached chunk state first so failed authentication can never leave stale bytes.
+        self.loaded_chunk = None;
+        self.chunk_buf.clear();
+
+        let rel_offset = chunk_idx
+            .checked_mul(AEAD_CHUNK_STORED_SIZE)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "encrypted chunk offset overflow",
+                )
+            })?;
+        let abs_offset = self.start.checked_add(rel_offset).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encrypted chunk offset overflow",
+            )
+        })?;
+        let is_final = chunk_idx.checked_add(1) == Some(self.chunk_count);
+        let ct_len_u64 = if is_final {
+            self.stored_len.checked_sub(rel_offset).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "encrypted chunk length underflow",
+                )
+            })?
+        } else {
+            AEAD_CHUNK_STORED_SIZE
+        };
+        let ct_len = usize::try_from(ct_len_u64).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encrypted chunk exceeds addressable memory",
+            )
+        })?;
+
+        self.file.seek(SeekFrom::Start(abs_offset))?;
+        self.chunk_buf.resize(ct_len, 0);
+        self.file.read_exact(&mut self.chunk_buf)?;
+        self.cipher
+            .decrypt_chunk_in_place(chunk_idx, is_final, &mut self.chunk_buf)?;
+        self.loaded_chunk = Some(chunk_idx);
+        Ok(())
+    }
+
+    fn seek_pos(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next = resolve_seek(self.pos, self.plain_len, style)?;
+        self.pos = next;
+        Ok(next)
+    }
+}
+
+impl Read for ChunkedDecryptReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Always authenticate an empty entry's 16-byte tag before reporting EOF.
+        if self.plain_len == 0 {
+            if self.loaded_chunk != Some(0) {
+                self.load_chunk(0)?;
+            }
+            return Ok(0);
+        }
+        if self.pos >= self.plain_len {
+            return Ok(0);
+        }
+
+        let chunk_idx = self.pos / AEAD_CHUNK_SIZE_U64;
+        if self.loaded_chunk != Some(chunk_idx) {
+            self.load_chunk(chunk_idx)?;
+        }
+
+        let chunk_offset = usize::try_from(self.pos % AEAD_CHUNK_SIZE_U64).unwrap_or(usize::MAX);
+        let Some(available) = self.chunk_buf.get(chunk_offset..) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decrypted chunk shorter than expected",
+            ));
+        };
+        let n = buf.len().min(available.len());
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), available.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        self.pos = self
+            .pos
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+}
+
+impl AsyncRead for ChunkedDecryptReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.get_mut().read(buf))
+    }
+}
+
+impl AsyncSeek for ChunkedDecryptReader {
+    fn poll_seek(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        pos: SeekFrom,
+    ) -> Poll<io::Result<u64>> {
+        Poll::Ready(self.get_mut().seek_pos(pos))
+    }
+}
+
+impl Reader for ChunkedDecryptReader {
+    fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
+        Ok(self)
+    }
+}
+
+fn resolve_seek(pos: u64, len: u64, style: SeekFrom) -> io::Result<u64> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid seek to a negative or overflowing position",
+        )
+    };
+    match style {
+        SeekFrom::Start(offset) => Ok(offset),
+        SeekFrom::End(delta) => len.checked_add_signed(delta).ok_or_else(invalid),
+        SeekFrom::Current(delta) => pos.checked_add_signed(delta).ok_or_else(invalid),
     }
 }
 
@@ -426,25 +716,23 @@ fn read_and_decode_toc_bytes(
         )
     })?;
     reader.seek(SeekFrom::Start(header.toc_offset))?;
-    let mut toc_stored = vec![0_u8; toc_len];
-    reader.read_exact(&mut toc_stored)?;
+    let mut toc_buf = vec![0_u8; toc_len];
+    reader.read_exact(&mut toc_buf)?;
 
-    let toc_decrypted = if let Some(cipher) = cipher {
-        cipher.decrypt_toc(expected_bucket, &header.digest, header_bytes, &toc_stored)?
-    } else {
-        toc_stored
-    };
+    if let Some(cipher) = cipher {
+        cipher.decrypt_toc_in_place(expected_bucket, &header.digest, header_bytes, &mut toc_buf)?;
+    }
 
     if header.is_toc_compressed() {
-        codec::decompress_zstd(&toc_decrypted, header.toc_raw_len)
+        codec::decompress_zstd(&toc_buf, header.toc_raw_len)
     } else {
-        if u64::try_from(toc_decrypted.len()).ok() != Some(header.toc_raw_len) {
+        if u64::try_from(toc_buf.len()).ok() != Some(header.toc_raw_len) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("bucket TOC length mismatch in {}", path.display()),
             ));
         }
-        Ok(toc_decrypted)
+        Ok(toc_buf)
     }
 }
 
@@ -627,19 +915,30 @@ fn validate_entry_meta(
         ));
     }
 
-    if encrypted && meta.stored_len < AEAD_TAG_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "encrypted entry {entry_path:?} is shorter than AEAD tag in bucket {}",
-                bucket_path.display()
-            ),
-        ));
+    if encrypted {
+        if meta.stored_len < AEAD_TAG_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "encrypted entry {entry_path:?} is shorter than AEAD tag in bucket {}",
+                    bucket_path.display()
+                ),
+            ));
+        }
+        if encrypted_entry_layout(meta.stored_len).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "encrypted entry {entry_path:?} has invalid chunk framing in bucket {}",
+                    bucket_path.display()
+                ),
+            ));
+        }
     }
 
     if meta.flags & ENTRY_FLAG_COMPRESSED == 0 {
         let expected_stored = if encrypted {
-            meta.raw_len.checked_add(AEAD_TAG_SIZE)
+            encrypted_entry_stored_len(meta.raw_len)
         } else {
             Some(meta.raw_len)
         };
@@ -712,11 +1011,14 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    use super::{parse_toc_entries, resolve_bucket_dir_with};
+    use super::{ExtoAssetReader, parse_toc_entries, resolve_bucket_dir_with, resolve_seek};
     use crate::format::{
-        AEAD_TAG_SIZE, BucketHeader, ENTRY_FLAG_COMPRESSED, HEADER_FLAG_ENCRYPTED, HEADER_SIZE,
-        bucket_for_path,
+        AEAD_CHUNK_SIZE_U64, AEAD_CHUNK_STORED_SIZE, AEAD_TAG_SIZE, BucketHeader,
+        ENTRY_FLAG_COMPRESSED, ExtoConfig, HEADER_FLAG_ENCRYPTED, HEADER_SIZE, bucket_for_path,
+        encrypted_entry_stored_len,
     };
+    use bevy_asset::io::AssetReader;
+    use futures_lite::future::block_on;
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -1091,5 +1393,91 @@ mod tests {
             1,
             "length mismatch",
         );
+    }
+
+    #[test]
+    fn parse_toc_entries_validates_encrypted_chunk_framing() {
+        let header_size = u64::try_from(HEADER_SIZE).unwrap();
+
+        // Encrypted entry with malformed trailing chunk framing (`1..=AEAD_TAG_SIZE`).
+        for bad_stored in [
+            AEAD_CHUNK_STORED_SIZE + 1,
+            AEAD_CHUNK_STORED_SIZE + AEAD_TAG_SIZE,
+        ] {
+            let bad_chunk = encode_toc_entry(
+                b"a.txt",
+                ENTRY_FLAG_COMPRESSED,
+                header_size,
+                bad_stored,
+                999,
+            );
+            assert_toc_err(
+                &bad_chunk,
+                toc_header(
+                    HEADER_FLAG_ENCRYPTED,
+                    1,
+                    header_size + bad_stored,
+                    bad_chunk.len(),
+                ),
+                0,
+                1,
+                "invalid chunk framing",
+            );
+        }
+
+        // Valid multi-chunk encrypted uncompressed entry passes.
+        let multi_raw = AEAD_CHUNK_SIZE_U64 + 42;
+        let multi_stored = encrypted_entry_stored_len(multi_raw).unwrap();
+        let valid_multi = encode_toc_entry(b"a.txt", 0, header_size, multi_stored, multi_raw);
+        assert_eq!(
+            parse_toc_entries(
+                &valid_multi,
+                Path::new("test.gamedat"),
+                toc_header(
+                    HEADER_FLAG_ENCRYPTED,
+                    1,
+                    header_size + multi_stored,
+                    valid_multi.len(),
+                ),
+                0,
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn asset_reader_futures_are_lazy_until_polled() {
+        let missing = TestDir::new("lazy_futures").0.join("does_not_exist");
+        let cfg = ExtoConfig::new(2, "gamedat", missing).unwrap();
+        let reader = ExtoAssetReader::new(cfg);
+
+        {
+            let _read_fut = reader.read(Path::new("a.txt"));
+            let _meta_fut = reader.read_meta(Path::new("a.txt"));
+            let _dir_fut = reader.read_directory(Path::new(""));
+            let _is_dir_fut = reader.is_directory(Path::new(""));
+            assert!(reader.index.get().is_none());
+        }
+        assert!(reader.index.get().is_none());
+
+        // Polling triggers index loading (and surfaces the missing directory error).
+        assert!(block_on(reader.is_directory(Path::new(""))).is_err());
+        assert!(reader.index.get().is_some());
+    }
+
+    #[test]
+    fn resolve_seek_handles_bounds_and_overflow() {
+        assert_eq!(resolve_seek(4, 10, std::io::SeekFrom::Start(7)).unwrap(), 7);
+        assert_eq!(resolve_seek(4, 10, std::io::SeekFrom::End(-3)).unwrap(), 7);
+        assert_eq!(
+            resolve_seek(4, 10, std::io::SeekFrom::Current(-4)).unwrap(),
+            0
+        );
+        assert!(resolve_seek(4, 10, std::io::SeekFrom::End(-11)).is_err());
+        assert!(resolve_seek(4, 10, std::io::SeekFrom::Current(-5)).is_err());
+        assert!(resolve_seek(u64::MAX, 10, std::io::SeekFrom::Current(1)).is_err());
     }
 }

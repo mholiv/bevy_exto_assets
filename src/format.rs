@@ -63,6 +63,56 @@ pub const ENTRY_KNOWN_FLAGS: u8 = ENTRY_FLAG_COMPRESSED;
 /// Byte length of the AES-256-GCM-SIV authentication tag appended to each ciphertext.
 pub const AEAD_TAG_SIZE: u64 = 16;
 
+/// Maximum plaintext byte length of a single encrypted entry chunk (`64 KiB`).
+pub const AEAD_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Maximum plaintext byte length of a single encrypted entry chunk as `u64`.
+pub const AEAD_CHUNK_SIZE_U64: u64 = 64 * 1024;
+
+/// Stored ciphertext byte length of a full encrypted entry chunk (plaintext + tag).
+pub const AEAD_CHUNK_STORED_SIZE: u64 = AEAD_CHUNK_SIZE_U64 + AEAD_TAG_SIZE;
+
+/// Returns the stored ciphertext byte length for a chunked encrypted entry of `plain_len` bytes,
+/// or `None` on `u64` overflow.
+#[must_use]
+pub const fn encrypted_entry_stored_len(plain_len: u64) -> Option<u64> {
+    let chunks = if plain_len == 0 {
+        1
+    } else {
+        plain_len.div_ceil(AEAD_CHUNK_SIZE_U64)
+    };
+    let Some(tags) = chunks.checked_mul(AEAD_TAG_SIZE) else {
+        return None;
+    };
+    plain_len.checked_add(tags)
+}
+
+/// Validates a chunked encrypted entry's `stored_len` and returns `(chunk_count, plain_len)`.
+///
+/// Empty entries occupy one 0-byte final chunk (`stored_len == AEAD_TAG_SIZE`). Non-empty entries
+/// never emit a trailing empty chunk, so a final remainder in `1..=AEAD_TAG_SIZE` is invalid.
+#[must_use]
+pub const fn encrypted_entry_layout(stored_len: u64) -> Option<(u64, u64)> {
+    if stored_len < AEAD_TAG_SIZE {
+        return None;
+    }
+    if stored_len == AEAD_TAG_SIZE {
+        return Some((1, 0));
+    }
+    let full_chunks = stored_len / AEAD_CHUNK_STORED_SIZE;
+    let rem = stored_len % AEAD_CHUNK_STORED_SIZE;
+    if rem == 0 {
+        Some((full_chunks, full_chunks * AEAD_CHUNK_SIZE_U64))
+    } else if rem > AEAD_TAG_SIZE {
+        Some((
+            full_chunks + 1,
+            full_chunks * AEAD_CHUNK_SIZE_U64 + (rem - AEAD_TAG_SIZE),
+        ))
+    } else {
+        None
+    }
+}
+
 /// Fixed byte length of a serialized [`BucketHeader`]
 /// (`magic + version + flags + reserved + digest + entry_count + toc_offset + toc_len + toc_raw_len`).
 pub const HEADER_SIZE: usize = 72;
@@ -789,6 +839,35 @@ mod tests {
             Compression::Zstd(MIN_COMPRESSION_LEVEL - 1)
                 .validate()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn encrypted_chunk_layout_is_bijective_and_rejects_malformed_lengths() {
+        for (plain, expected_chunks) in [
+            (0, 1),
+            (1, 1),
+            (AEAD_CHUNK_SIZE_U64 - 1, 1),
+            (AEAD_CHUNK_SIZE_U64, 1),
+            (AEAD_CHUNK_SIZE_U64 + 1, 2),
+            (AEAD_CHUNK_SIZE_U64 * 2, 2),
+            (AEAD_CHUNK_SIZE_U64 * 2 + 17, 3),
+        ] {
+            let stored = encrypted_entry_stored_len(plain).unwrap();
+            assert_eq!(stored, plain + expected_chunks * AEAD_TAG_SIZE);
+            assert_eq!(
+                encrypted_entry_layout(stored),
+                Some((expected_chunks, plain))
+            );
+        }
+
+        assert_eq!(encrypted_entry_stored_len(u64::MAX), None);
+        assert_eq!(encrypted_entry_layout(0), None);
+        assert_eq!(encrypted_entry_layout(AEAD_TAG_SIZE - 1), None);
+        assert_eq!(encrypted_entry_layout(AEAD_CHUNK_STORED_SIZE + 1), None);
+        assert_eq!(
+            encrypted_entry_layout(AEAD_CHUNK_STORED_SIZE + AEAD_TAG_SIZE),
+            None
         );
     }
 }

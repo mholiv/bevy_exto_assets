@@ -13,7 +13,7 @@ aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, f
 bevy_app = { version = "0.20", default-features = false }
 bevy_asset = { version = "0.20", default-features = false }
 blake3 = { version = "1.8", features = ["pure"] }
-futures-lite = { version = "2.6", default-features = false }
+futures-lite = { version = "2.6", default-features = false, features = ["std"] }
 log = "0.4"
 structured-zstd = { version = "0.4.4", optional = true, default-features = false, features = ["std", "kernel-avx2", "kernel-sve", "kernel-simd128"] }
 
@@ -25,7 +25,6 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 bevy_reflect = { version = "0.20", default-features = false }
-futures-lite = { version = "2.6", default-features = false, features = ["std"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [lints.rust]

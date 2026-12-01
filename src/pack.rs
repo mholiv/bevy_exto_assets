@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    codec::{self, BucketCipher, BucketCompressor},
+    codec::{self, BucketCipher, BucketCompressor, ChunkEncryptWriter, StreamCompressOutcome},
     format::{
         AEAD_TAG_SIZE, BucketHeader, Compression, ENTRY_FLAG_COMPRESSED, Encryption, ExtoConfig,
         HEADER_FLAG_ENCRYPTED, HEADER_FLAG_TOC_COMPRESSED, HEADER_SIZE, MAGIC, bucket_filename,
@@ -458,15 +458,16 @@ fn write_bucket_file(
     let mut current_offset = u64::try_from(HEADER_SIZE)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header size overflow"))?;
     let mut written_entries = Vec::with_capacity(entries.len());
-    let passthrough = config.compression() == Compression::None && cipher.is_none();
+    let compress_enabled = config.compression() != Compression::None;
 
     for (entry, &expected_len) in entries.iter().zip(sizes) {
         let (entry_flags, stored_len) = write_entry_payload(
             index,
             entry,
             expected_len,
+            current_offset,
             &digest,
-            passthrough,
+            compress_enabled,
             compressor,
             cipher,
             &mut writer,
@@ -494,7 +495,7 @@ fn write_bucket_file(
         )
     })?;
 
-    let (toc_payload, toc_compressed) = compressor.compress_if_smaller(&toc_plain);
+    let (mut toc_payload, toc_compressed) = compressor.compress_vec_if_smaller(toc_plain);
     let toc_pre_len = u64::try_from(toc_payload.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -533,22 +534,24 @@ fn write_bucket_file(
     let header_bytes = header.encode();
 
     if let Some(cipher) = cipher {
-        let encrypted_toc = cipher.encrypt_toc(index, &digest, &header_bytes, &toc_payload)?;
-        if u64::try_from(encrypted_toc.len()).ok() != Some(toc_len) {
+        cipher.encrypt_toc_in_place(index, &digest, &header_bytes, &mut toc_payload)?;
+        if u64::try_from(toc_payload.len()).ok() != Some(toc_len) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "encrypted bucket TOC length mismatch",
             ));
         }
-        writer.write_all(&encrypted_toc)?;
-    } else {
-        writer.write_all(&toc_payload)?;
     }
+    writer.write_all(&toc_payload)?;
 
     writer.flush()?;
     let mut file = writer
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?;
+    let final_len = toc_offset
+        .checked_add(toc_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bucket size overflow"))?;
+    file.set_len(final_len)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header_bytes)?;
     file.flush()?;
@@ -563,60 +566,72 @@ fn write_entry_payload(
     index: usize,
     entry: &SourceAsset,
     expected_len: u64,
+    start_offset: u64,
     digest: &[u8; 32],
-    passthrough: bool,
+    compress_enabled: bool,
     compressor: &mut BucketCompressor,
     cipher: Option<&BucketCipher>,
-    writer: &mut impl Write,
+    writer: &mut (impl Write + Seek),
 ) -> io::Result<(u8, u64)> {
-    if passthrough {
-        let mut reader = BufReader::new(File::open(&entry.full_path)?);
+    let mut source = File::open(&entry.full_path)?;
+
+    if compress_enabled && expected_len > 0 {
+        let compressed = if let Some(cipher) = cipher {
+            let entry_cipher = cipher.entry_cipher(
+                index,
+                digest,
+                &entry.norm_path,
+                ENTRY_FLAG_COMPRESSED,
+                expected_len,
+            )?;
+            let mut chunk_writer = ChunkEncryptWriter::new(entry_cipher, writer, expected_len);
+            match compressor.compress_stream_if_smaller(
+                &mut source,
+                expected_len,
+                &mut chunk_writer,
+            )? {
+                StreamCompressOutcome::Compressed { .. } => Some(chunk_writer.finish()?),
+                StreamCompressOutcome::NotSmaller => None,
+                StreamCompressOutcome::SourceLengthMismatch => {
+                    return Err(asset_changed_err(&entry.full_path));
+                }
+            }
+        } else {
+            match compressor.compress_stream_if_smaller(&mut source, expected_len, writer)? {
+                StreamCompressOutcome::Compressed { written } => Some(written),
+                StreamCompressOutcome::NotSmaller => None,
+                StreamCompressOutcome::SourceLengthMismatch => {
+                    return Err(asset_changed_err(&entry.full_path));
+                }
+            }
+        };
+
+        if let Some(stored_len) = compressed {
+            return Ok((ENTRY_FLAG_COMPRESSED, stored_len));
+        }
+        // Rewind over any aborted compressed bytes before streaming the raw fallback.
+        writer.seek(SeekFrom::Start(start_offset))?;
+        source.seek(SeekFrom::Start(0))?;
+    }
+
+    let mut reader = BufReader::new(source);
+    let stored_len = if let Some(cipher) = cipher {
+        let entry_cipher = cipher.entry_cipher(index, digest, &entry.norm_path, 0, expected_len)?;
+        let mut chunk_writer = ChunkEncryptWriter::new(entry_cipher, writer, expected_len);
+        let copied = io::copy(&mut reader, &mut chunk_writer)?;
+        if copied != expected_len {
+            return Err(asset_changed_err(&entry.full_path));
+        }
+        chunk_writer.finish()?
+    } else {
         let copied = io::copy(&mut reader, writer)?;
         if copied != expected_len {
             return Err(asset_changed_err(&entry.full_path));
         }
-        return Ok((0_u8, copied));
-    }
-
-    let raw = fs::read(&entry.full_path)?;
-    if u64::try_from(raw.len()).ok() != Some(expected_len) {
-        return Err(asset_changed_err(&entry.full_path));
-    }
-
-    let (maybe_compressed, is_compressed) = compressor.compress_if_smaller(&raw);
-    let entry_flags = if is_compressed {
-        ENTRY_FLAG_COMPRESSED
-    } else {
-        0
+        copied
     };
 
-    let stored_len = if let Some(cipher) = cipher {
-        let ciphertext = cipher.encrypt_entry(
-            index,
-            digest,
-            &entry.norm_path,
-            entry_flags,
-            expected_len,
-            &maybe_compressed,
-        )?;
-        writer.write_all(&ciphertext)?;
-        u64::try_from(ciphertext.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "encrypted payload length overflow",
-            )
-        })?
-    } else {
-        writer.write_all(&maybe_compressed)?;
-        u64::try_from(maybe_compressed.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "compressed payload length overflow",
-            )
-        })?
-    };
-
-    Ok((entry_flags, stored_len))
+    Ok((0_u8, stored_len))
 }
 
 fn encode_toc(entries: &[WrittenEntry<'_>]) -> io::Result<Vec<u8>> {
