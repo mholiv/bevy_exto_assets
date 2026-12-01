@@ -188,7 +188,8 @@ impl ExtoConfig {
 /// # Errors
 ///
 /// Returns an [`io::Error`] if `assets_dir` cannot be read, contains a directory symlink cycle,
-/// any path is non-UTF-8, compression or encryption fails, or writing bucket files fails.
+/// any path is non-UTF-8, two files normalize to the same asset path, compression or encryption
+/// fails, or writing bucket files fails.
 pub fn pack(assets_dir: &Path, config: &ExtoConfig) -> io::Result<PackReport> {
     let (files, _dirs) = pack::collect_assets(assets_dir)?;
     pack::pack_collected(&files, config.output_dir(), config)

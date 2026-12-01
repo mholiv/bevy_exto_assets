@@ -56,7 +56,8 @@ struct WrittenEntry<'a> {
 /// # Errors
 ///
 /// Returns an [`io::Error`] if `assets_dir` is not a readable directory, contains a directory
-/// symlink cycle, or contains an invalid non-UTF-8 relative path.
+/// symlink cycle, contains an invalid non-UTF-8 relative path, or contains two files that
+/// normalize to the same asset path.
 pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<PathBuf>)> {
     if !assets_dir.is_dir() {
         return Err(io::Error::new(
@@ -80,7 +81,26 @@ pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<Pa
         &mut files,
     )?;
     dirs.sort();
-    files.sort_by(|a, b| a.norm_path.cmp(&b.norm_path));
+    files.sort_by(|a, b| {
+        a.norm_path
+            .cmp(&b.norm_path)
+            .then_with(|| a.full_path.cmp(&b.full_path))
+    });
+
+    if let Some((first, second)) = files.windows(2).find_map(|pair| match pair {
+        [a, b] if a.norm_path == b.norm_path => Some((a, b)),
+        _ => None,
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "colliding normalized asset path {:?}: {} and {}",
+                first.norm_path,
+                first.full_path.display(),
+                second.full_path.display(),
+            ),
+        ));
+    }
 
     Ok((files, dirs))
 }
@@ -757,6 +777,23 @@ mod tests {
             let (files, _dirs) = collect_assets(&assets)?;
             let paths: Vec<&str> = files.iter().map(|f| f.norm_path.as_str()).collect();
             assert_eq!(paths, vec!["a/tex.bin", "b/tex.bin"]);
+            Ok(())
+        }
+
+        #[test]
+        fn collect_assets_rejects_colliding_normalized_paths() -> io::Result<()> {
+            let base = TempDir::new("colliding_paths")?;
+            let assets = base.0.join("assets");
+            let sub = assets.join("sub");
+            fs::create_dir_all(&sub)?;
+            fs::write(sub.join("a.png"), b"slash")?;
+            fs::write(assets.join(r"sub\a.png"), b"backslash")?;
+
+            let Err(err) = collect_assets(&assets) else {
+                return Err(io::Error::other("expected normalized path collision error"));
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("sub/a.png"));
             Ok(())
         }
     }
