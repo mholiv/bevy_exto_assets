@@ -6,7 +6,7 @@ use std::{
     env,
     ffi::OsStr,
     fs::File,
-    io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
+    io::{self, Cursor, Read, Seek, SeekFrom},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
@@ -353,16 +353,15 @@ fn read_bucket_toc(
     total_buckets: NonZeroUsize,
     cipher: Option<&BucketCipher>,
 ) -> io::Result<([u8; 32], HashMap<String, EntryMeta>)> {
-    let file = File::open(path).map_err(|err| {
+    let mut file = File::open(path).map_err(|err| {
         io::Error::new(
             err.kind(),
             format!("failed to open bucket {}: {err}", path.display()),
         )
     })?;
     let file_len = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
 
-    let (header, header_bytes) = BucketHeader::read_raw_from(&mut reader)?;
+    let (header, header_bytes) = BucketHeader::read_raw_from(&mut file)?;
     validate_bucket_encryption_mode(path, header.is_encrypted(), cipher.is_some())?;
 
     if header.toc_offset.checked_add(header.toc_len) != Some(file_len) {
@@ -376,7 +375,7 @@ fn read_bucket_toc(
     }
 
     let toc_plain = read_and_decode_toc_bytes(
-        &mut reader,
+        &mut file,
         path,
         header,
         &header_bytes,
