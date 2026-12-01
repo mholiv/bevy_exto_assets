@@ -94,6 +94,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     emit_baked_config(&out_dir, &config, manifest_cfg.embed_key)?;
 
+    println!("cargo::rerun-if-env-changed=EXTO_SKIP_PACK");
+    if manifest::should_skip_pack(env::var("EXTO_SKIP_PACK").ok().as_deref()) {
+        return Ok(());
+    }
+
     let assets_dir = match manifest::resolve_assets_dir(&project_root, asset_root_env.as_deref()) {
         AssetsDir::Found(dir) => dir,
         AssetsDir::Missing {

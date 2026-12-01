@@ -306,6 +306,18 @@ pub fn render_baked_config(config: &ExtoConfig, embed_key: bool) -> io::Result<(
     Ok((generated, external_key))
 }
 
+/// Returns `true` if `raw` enables `EXTO_SKIP_PACK` (`"1"`, `"true"`, or `"yes"`,
+/// case-insensitive).
+#[must_use]
+pub fn should_skip_pack(raw: Option<&str>) -> bool {
+    raw.is_some_and(|val| {
+        matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
 /// Resolves the assets directory mirroring Bevy's `BEVY_ASSET_ROOT` and `imported_assets/Default`
 /// vs `assets` lookup order.
 pub fn resolve_assets_dir(project_root: &Path, asset_root_env: Option<&OsStr>) -> AssetsDir {
@@ -1410,5 +1422,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn should_skip_pack_parses_truthy_values() {
+        for truthy in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(
+                should_skip_pack(Some(truthy)),
+                "expected true for {truthy:?}"
+            );
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("2"),
+        ] {
+            assert!(!should_skip_pack(falsy), "expected false for {falsy:?}");
+        }
     }
 }
