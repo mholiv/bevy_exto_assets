@@ -1,6 +1,6 @@
 //! Build script that reads `[package.metadata.bevy_exto_assets]` (or
-//! `[workspace.metadata.bevy_exto_assets]`), packs changed asset buckets incrementally, and bakes
-//! the resolved settings into compile-time environment variables for runtime use.
+//! `[workspace.metadata.bevy_exto_assets]`), packs changed asset buckets incrementally, and writes
+//! the resolved settings as compile-time constants into `OUT_DIR`.
 
 use std::{
     env, fs, io,
@@ -180,43 +180,42 @@ fn emit_baked_config(out_dir: &Path, config: &ExtoConfig, embed_key: bool) -> io
             "output_dir must be valid UTF-8",
         )
     })?;
-    println!("cargo::rustc-env=EXTO_BAKED_BUCKETS={}", config.buckets());
-    println!(
-        "cargo::rustc-env=EXTO_BAKED_EXTENSION={}",
-        config.extension()
+
+    let compression = match config.compression() {
+        Compression::None => String::from("Compression::None"),
+        Compression::Zstd(level) => format!("Compression::Zstd({level})"),
+    };
+
+    let encryption_key = match config.encryption() {
+        Encryption::None => String::from("None"),
+        Encryption::AesGcmSiv(key) if embed_key => {
+            // Write key bytes only into OUT_DIR (never stdout) so build logs never expose secrets.
+            let bytes = key
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:#04x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Some([{bytes}])")
+        }
+        Encryption::AesGcmSiv(_) => {
+            println!("cargo::rustc-cfg=exto_external_key");
+            String::from("None")
+        }
+    };
+
+    let generated = format!(
+        "const BAKED_BUCKETS: usize = {};\n\
+         const BAKED_EXTENSION: &str = {:?};\n\
+         const BAKED_DIR: &str = {:?};\n\
+         const BAKED_COMPRESSION: Compression = {compression};\n\
+         const BAKED_ENCRYPTION_KEY: Option<[u8; 32]> = {encryption_key};\n",
+        config.buckets(),
+        config.extension(),
+        dir,
     );
-    println!("cargo::rustc-env=EXTO_BAKED_DIR={dir}");
 
-    match config.compression() {
-        Compression::None => {
-            println!("cargo::rustc-env=EXTO_BAKED_COMPRESSION=none");
-        }
-        Compression::Zstd(level) => {
-            println!("cargo::rustc-env=EXTO_BAKED_COMPRESSION=zstd");
-            println!("cargo::rustc-env=EXTO_BAKED_COMPRESSION_LEVEL={level}");
-        }
-    }
-
-    let key_path = out_dir.join("exto_key.bin");
-    match config.encryption() {
-        Encryption::None => {
-            println!("cargo::rustc-env=EXTO_BAKED_ENCRYPTION=none");
-            write_if_changed(&key_path, &[])?;
-        }
-        Encryption::AesGcmSiv(key) => {
-            println!("cargo::rustc-env=EXTO_BAKED_ENCRYPTION=aes-gcm-siv");
-            if embed_key {
-                // Write raw key bytes into OUT_DIR instead of printing via `rustc-env` so build
-                // logs (including `cargo build -vv`) never expose key material.
-                write_if_changed(&key_path, key.as_bytes())?;
-            } else {
-                write_if_changed(&key_path, &[])?;
-                println!("cargo::rustc-cfg=exto_external_key");
-            }
-        }
-    }
-
-    Ok(())
+    write_if_changed(&out_dir.join("baked_config.rs"), generated.as_bytes())
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -255,7 +254,8 @@ fn resolve_assets_dir(project_root: &Path) -> Option<PathBuf> {
             },
         );
 
-    let imported = asset_root.join("imported_assets").join("Default");
+    let imported_root = asset_root.join("imported_assets");
+    let imported = imported_root.join("Default");
     if imported.is_dir() {
         return Some(imported);
     }
@@ -265,14 +265,18 @@ fn resolve_assets_dir(project_root: &Path) -> Option<PathBuf> {
         return Some(default_assets);
     }
 
-    println!("cargo::rerun-if-changed={}", imported.display());
-    println!("cargo::rerun-if-changed={}", default_assets.display());
+    // shortcut: Cargo treats missing rerun-if-changed paths as permanently dirty and scans
+    // directories recursively (including `target/` under `asset_root`), so creating `assets/`
+    // later requires touching `Cargo.toml`; revisit if Cargo adds shallow/existence watches.
+    if imported_root.is_dir() {
+        println!("cargo::rerun-if-changed={}", imported_root.display());
+    }
 
     let building_self = env::var_os("CARGO_MANIFEST_DIR")
         .is_some_and(|manifest_dir| Path::new(&manifest_dir) == project_root);
     if !building_self {
         println!(
-            "cargo::warning=bevy_exto_assets could not find an assets directory at {}; skipping asset packing",
+            "cargo::warning=bevy_exto_assets could not find an assets directory at {}; skipping asset packing (touch Cargo.toml after creating it to re-run)",
             default_assets.display()
         );
     }
