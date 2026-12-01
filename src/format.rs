@@ -780,7 +780,15 @@ mod tests {
             Compression::Zstd(MAX_COMPRESSION_LEVEL).validate().unwrap(),
             Compression::Zstd(MAX_COMPRESSION_LEVEL)
         );
-        assert!(Compression::Zstd(MAX_COMPRESSION_LEVEL + 1).validate().is_err());
-        assert!(Compression::Zstd(MIN_COMPRESSION_LEVEL - 1).validate().is_err());
+        assert!(
+            Compression::Zstd(MAX_COMPRESSION_LEVEL + 1)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Compression::Zstd(MIN_COMPRESSION_LEVEL - 1)
+                .validate()
+                .is_err()
+        );
     }
 }

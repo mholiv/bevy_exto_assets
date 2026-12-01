@@ -109,10 +109,7 @@ pub fn parse_manifest_config(toml_source: &str) -> io::Result<ManifestConfig> {
         (None, None) => None,
     };
 
-    let fields = section.map_or_else(
-        || Ok(RawManifestFields::default()),
-        parse_section_fields,
-    )?;
+    let fields = section.map_or_else(|| Ok(RawManifestFields::default()), parse_section_fields)?;
 
     let compression = resolve_compression(fields.compression_mode, fields.compression_level)?;
     let encryption_key =
@@ -190,7 +187,9 @@ fn parse_section_fields(table: &dyn TableLike) -> io::Result<RawManifestFields<'
 
 fn parse_key_source_field(key: &str, item: &Item) -> io::Result<EncryptionKeySource> {
     let raw = item.as_str().ok_or_else(|| {
-        invalid_data(format!("`{key}` in metadata.bevy_exto_assets must be a string"))
+        invalid_data(format!(
+            "`{key}` in metadata.bevy_exto_assets must be a string"
+        ))
     })?;
     match key {
         "encryption_key_env" => {
@@ -463,7 +462,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             file_key.encryption_key,
-            Some(EncryptionKeySource::File(PathBuf::from("secrets/asset.key")))
+            Some(EncryptionKeySource::File(PathBuf::from(
+                "secrets/asset.key"
+            )))
         );
     }
 

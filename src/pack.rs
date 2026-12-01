@@ -263,11 +263,7 @@ fn compute_bucket_digest(
     config: &ExtoConfig,
 ) -> io::Result<([u8; 32], Vec<u64>)> {
     let mut hasher = blake3::Hasher::new_derive_key("bevy_exto_assets v1 bucket digest");
-    hasher.update(
-        &u64::try_from(index)
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
+    hasher.update(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
 
     match config.compression() {
         Compression::None => {
@@ -327,10 +323,7 @@ fn compute_bucket_digest(
         if total_read != expected_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "asset changed while hashing: {}",
-                    entry.full_path.display()
-                ),
+                format!("asset changed while hashing: {}", entry.full_path.display()),
             ));
         }
         sizes.push(expected_len);
@@ -414,7 +407,11 @@ fn create_temp_bucket_file(
     for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let seq = counter.fetch_add(1, Ordering::Relaxed);
         let tmp_path = temp_bucket_path(target_path, pid, seq);
-        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
             Ok(file) => return Ok((tmp_path, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
@@ -491,16 +488,25 @@ fn write_bucket_file(
     let toc_offset = current_offset;
     let toc_plain = encode_toc(&written_entries)?;
     let toc_raw_len = u64::try_from(toc_plain.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "bucket TOC byte length overflow")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bucket TOC byte length overflow",
+        )
     })?;
 
     let (toc_payload, toc_compressed) = compressor.compress_if_smaller(&toc_plain);
     let toc_pre_len = u64::try_from(toc_payload.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "bucket TOC byte length overflow")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bucket TOC byte length overflow",
+        )
     })?;
     let toc_len = if cipher.is_some() {
         toc_pre_len.checked_add(AEAD_TAG_SIZE).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "bucket TOC byte length overflow")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bucket TOC byte length overflow",
+            )
         })?
     } else {
         toc_pre_len
@@ -540,7 +546,9 @@ fn write_bucket_file(
     }
 
     writer.flush()?;
-    let mut file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
+    let mut file = writer
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header_bytes)?;
     file.flush()?;
@@ -593,12 +601,18 @@ fn write_entry_payload(
         )?;
         writer.write_all(&ciphertext)?;
         u64::try_from(ciphertext.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "encrypted payload length overflow")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encrypted payload length overflow",
+            )
         })?
     } else {
         writer.write_all(&maybe_compressed)?;
         u64::try_from(maybe_compressed.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "compressed payload length overflow")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compressed payload length overflow",
+            )
         })?
     };
 
@@ -659,11 +673,9 @@ fn cleanup_stale_buckets(output_dir: &Path, config: &ExtoConfig) -> io::Result<u
 }
 
 fn has_numeric_bucket_stem(file_name: &str) -> bool {
-    file_name
-        .split_once('.')
-        .is_some_and(|(stem, ext)| {
-            !stem.is_empty() && !ext.is_empty() && stem.bytes().all(|b| b.is_ascii_digit())
-        })
+    file_name.split_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && !ext.is_empty() && stem.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 fn has_exto_magic(path: &Path) -> bool {
@@ -680,10 +692,8 @@ mod tests {
 
     #[test]
     fn create_temp_bucket_file_skips_existing_collision() {
-        let dir = std::env::temp_dir().join(format!(
-            "bevy_exto_assets_temp_collision_{}",
-            process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bevy_exto_assets_temp_collision_{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -712,10 +722,8 @@ mod tests {
 
         impl TempDir {
             fn new(label: &str) -> io::Result<Self> {
-                let path = std::env::temp_dir().join(format!(
-                    "bevy_exto_assets_{label}_{}",
-                    process::id()
-                ));
+                let path = std::env::temp_dir()
+                    .join(format!("bevy_exto_assets_{label}_{}", process::id()));
                 let _ = fs::remove_dir_all(&path);
                 fs::create_dir_all(&path)?;
                 Ok(Self(path))
@@ -738,7 +746,9 @@ mod tests {
                 symlink(target, assets.join("loop"))?;
 
                 let Err(err) = collect_assets(&assets) else {
-                    return Err(io::Error::other(format!("expected cycle error for {label}")));
+                    return Err(io::Error::other(format!(
+                        "expected cycle error for {label}"
+                    )));
                 };
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }

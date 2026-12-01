@@ -491,9 +491,7 @@ mod tests {
 
         // Wrong expected length fails (guards against decompression bombs / truncation).
         assert!(decompress_zstd(&stored, 10).is_err());
-        assert!(
-            decompress_zstd(&stored, u64::try_from(compressible.len() + 1).unwrap()).is_err()
-        );
+        assert!(decompress_zstd(&stored, u64::try_from(compressible.len() + 1).unwrap()).is_err());
 
         // Empty and tiny incompressible payloads pass through uncompressed.
         let (empty, empty_compressed) = compressor.compress_if_smaller(b"");

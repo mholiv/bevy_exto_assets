@@ -381,7 +381,12 @@ fn verify_reader_semantics(cfg: ExtoConfig, assets: &Path) {
         assert!(reader.is_directory(Path::new("subdir")).await.unwrap());
         assert!(reader.is_directory(Path::new("subdir/")).await.unwrap());
         assert!(reader.is_directory(Path::new("subdir/deep")).await.unwrap());
-        assert!(!reader.is_directory(Path::new("example.test")).await.unwrap());
+        assert!(
+            !reader
+                .is_directory(Path::new("example.test"))
+                .await
+                .unwrap()
+        );
         assert!(!reader.is_directory(Path::new("missing")).await.unwrap());
 
         let root_entries: Vec<PathBuf> = reader
@@ -527,7 +532,8 @@ fn encryption_hides_paths_and_payloads_and_rejects_tampering_or_wrong_key() {
     for idx in 0..4 {
         let raw = fs::read(out.join(format!("{idx}.gamedat"))).unwrap();
         assert!(
-            !raw.windows(secret_path.len()).any(|w| w == secret_path.as_bytes()),
+            !raw.windows(secret_path.len())
+                .any(|w| w == secret_path.as_bytes()),
             "secret path leaked in bucket {idx}"
         );
         assert!(
@@ -573,10 +579,8 @@ fn encryption_hides_paths_and_payloads_and_rejects_tampering_or_wrong_key() {
     let secret_bucket = bucket_for_path(secret_path, NonZeroUsize::new(4).unwrap());
     let secret_bucket_path = out.join(format!("{secret_bucket}.gamedat"));
     let mut tampered = fs::read(&secret_bucket_path).unwrap();
-    let toc_offset = usize::try_from(u64::from_le_bytes(
-        tampered[48..56].try_into().unwrap(),
-    ))
-    .unwrap();
+    let toc_offset =
+        usize::try_from(u64::from_le_bytes(tampered[48..56].try_into().unwrap())).unwrap();
     tampered[toc_offset - 1] ^= 0x01;
     fs::write(&secret_bucket_path, &tampered).unwrap();
 
@@ -643,7 +647,10 @@ fn plugin_with_encryption_key_uses_baked_settings_and_attaches_key() {
 fn encryption_rejected_when_encryption_feature_disabled() {
     let cfg = ExtoConfig::new(4, "gamedat", "exto").unwrap();
     let key = EncryptionKey::from_bytes([0x42; 32]);
-    assert!(cfg.with_encryption(Encryption::AesGcmSiv(key.clone())).is_err());
+    assert!(
+        cfg.with_encryption(Encryption::AesGcmSiv(key.clone()))
+            .is_err()
+    );
     assert!(ExtoAssetPlugin::with_encryption_key(key).is_err());
 }
 
@@ -703,9 +710,7 @@ fn loads_packed_assets_through_bevy_asset_server() {
 
     let cfg = ExtoConfig::new(5, "dat", &out).unwrap();
     #[cfg(feature = "encryption")]
-    let cfg = cfg
-        .with_encryption(Encryption::AesGcmSiv(key_a()))
-        .unwrap();
+    let cfg = cfg.with_encryption(Encryption::AesGcmSiv(key_a())).unwrap();
     pack(&assets, &cfg).unwrap();
 
     let mut app = App::new();

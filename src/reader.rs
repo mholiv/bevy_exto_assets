@@ -281,15 +281,19 @@ fn load_index(config: &ExtoConfig) -> io::Result<BucketIndex> {
 }
 
 fn resolve_bucket_dir(configured: &Path) -> io::Result<PathBuf> {
-    resolve_bucket_dir_with(configured, env::var_os("BEVY_ASSET_ROOT").as_deref(), || {
-        let exe = env::current_exe()?;
-        exe.parent().map(Path::to_path_buf).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "could not determine executable directory",
-            )
-        })
-    })
+    resolve_bucket_dir_with(
+        configured,
+        env::var_os("BEVY_ASSET_ROOT").as_deref(),
+        || {
+            let exe = env::current_exe()?;
+            exe.parent().map(Path::to_path_buf).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "could not determine executable directory",
+                )
+            })
+        },
+    )
 }
 
 fn resolve_bucket_dir_with(
@@ -379,13 +383,7 @@ fn read_bucket_toc(
         expected_bucket,
         cipher,
     )?;
-    let entries = parse_toc_entries(
-        &toc_plain,
-        path,
-        header,
-        expected_bucket,
-        total_buckets,
-    )?;
+    let entries = parse_toc_entries(&toc_plain, path, header, expected_bucket, total_buckets)?;
 
     Ok((header.digest, entries))
 }
@@ -523,13 +521,8 @@ fn read_toc_entry(
     expected_bucket: usize,
     total_buckets: NonZeroUsize,
 ) -> io::Result<(String, EntryMeta)> {
-    let entry_path = read_toc_entry_path(
-        reader,
-        bucket_path,
-        toc_len,
-        expected_bucket,
-        total_buckets,
-    )?;
+    let entry_path =
+        read_toc_entry_path(reader, bucket_path, toc_len, expected_bucket, total_buckets)?;
 
     let mut meta_buf = [0_u8; 25];
     reader.read_exact(&mut meta_buf)?;
@@ -671,9 +664,7 @@ const fn read_le_u64(slice: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-fn build_directory_index(
-    buckets: &[HashMap<String, EntryMeta>],
-) -> HashMap<String, Vec<PathBuf>> {
+fn build_directory_index(buckets: &[HashMap<String, EntryMeta>]) -> HashMap<String, Vec<PathBuf>> {
     let mut tree: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     tree.insert(String::new(), BTreeSet::new());
 
@@ -717,13 +708,69 @@ mod tests {
     use std::{
         ffi::OsStr,
         fs, io,
+        num::NonZeroUsize,
         path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    use super::resolve_bucket_dir_with;
+    use super::{parse_toc_entries, resolve_bucket_dir_with};
+    use crate::format::{
+        AEAD_TAG_SIZE, BucketHeader, ENTRY_FLAG_COMPRESSED, HEADER_FLAG_ENCRYPTED, HEADER_SIZE,
+        bucket_for_path,
+    };
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn encode_toc_entry(
+        path: &[u8],
+        flags: u8,
+        offset: u64,
+        stored_len: u64,
+        raw_len: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4 + path.len() + 25);
+        buf.extend_from_slice(&u32::try_from(path.len()).unwrap().to_le_bytes());
+        buf.extend_from_slice(path);
+        buf.push(flags);
+        buf.extend_from_slice(&offset.to_le_bytes());
+        buf.extend_from_slice(&stored_len.to_le_bytes());
+        buf.extend_from_slice(&raw_len.to_le_bytes());
+        buf
+    }
+
+    fn toc_header(flags: u8, entry_count: u32, toc_offset: u64, toc_len: usize) -> BucketHeader {
+        let toc_len = u64::try_from(toc_len).unwrap();
+        BucketHeader {
+            flags,
+            digest: [0; 32],
+            entry_count,
+            toc_offset,
+            toc_len,
+            toc_raw_len: toc_len,
+        }
+    }
+
+    fn assert_toc_err(
+        toc: &[u8],
+        header: BucketHeader,
+        expected_bucket: usize,
+        total_buckets: usize,
+        expected_msg: &str,
+    ) {
+        let err = parse_toc_entries(
+            toc,
+            Path::new("test.gamedat"),
+            header,
+            expected_bucket,
+            NonZeroUsize::new(total_buckets).unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains(expected_msg),
+            "expected error containing {expected_msg:?}, got {err:?}"
+        );
+    }
 
     struct TestDir(PathBuf);
 
@@ -795,5 +842,255 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved, exe_buckets);
+    }
+
+    #[test]
+    fn parse_toc_entries_validates_structure() {
+        let header_size = u64::try_from(HEADER_SIZE).unwrap();
+        let one_bucket = NonZeroUsize::new(1).unwrap();
+
+        // Valid baselines: unencrypted uncompressed, encrypted uncompressed, encrypted compressed.
+        let valid_plain = encode_toc_entry(b"a.txt", 0, header_size, 10, 10);
+        let parsed = parse_toc_entries(
+            &valid_plain,
+            Path::new("test.gamedat"),
+            toc_header(0, 1, header_size + 10, valid_plain.len()),
+            0,
+            one_bucket,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+
+        let valid_enc = encode_toc_entry(b"a.txt", 0, header_size, 10 + AEAD_TAG_SIZE, 10);
+        assert_eq!(
+            parse_toc_entries(
+                &valid_enc,
+                Path::new("test.gamedat"),
+                toc_header(
+                    HEADER_FLAG_ENCRYPTED,
+                    1,
+                    header_size + 10 + AEAD_TAG_SIZE,
+                    valid_enc.len(),
+                ),
+                0,
+                one_bucket,
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+
+        let valid_comp = encode_toc_entry(
+            b"a.txt",
+            ENTRY_FLAG_COMPRESSED,
+            header_size,
+            AEAD_TAG_SIZE + 4,
+            100,
+        );
+        assert_eq!(
+            parse_toc_entries(
+                &valid_comp,
+                Path::new("test.gamedat"),
+                toc_header(
+                    HEADER_FLAG_ENCRYPTED,
+                    1,
+                    header_size + AEAD_TAG_SIZE + 4,
+                    valid_comp.len(),
+                ),
+                0,
+                one_bucket,
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+
+        // Truncated TOC (declared entry count exceeds minimum bytes available).
+        assert_toc_err(
+            &valid_plain,
+            toc_header(0, 2, header_size + 10, valid_plain.len()),
+            0,
+            1,
+            "truncated bucket TOC",
+        );
+
+        // Duplicate entry path.
+        let mut duplicate = valid_plain.clone();
+        duplicate.extend_from_slice(&valid_plain);
+        assert_toc_err(
+            &duplicate,
+            toc_header(0, 2, header_size + 10, duplicate.len()),
+            0,
+            1,
+            "duplicate entry",
+        );
+
+        // Trailing bytes after reading all declared entries.
+        let mut trailing = valid_plain;
+        trailing.push(0x00);
+        assert_toc_err(
+            &trailing,
+            toc_header(0, 1, header_size + 10, trailing.len()),
+            0,
+            1,
+            "trailing bytes in bucket TOC",
+        );
+
+        // Unknown entry flags.
+        let bad_flags = encode_toc_entry(b"a.txt", 0x80, header_size, 10, 10);
+        assert_toc_err(
+            &bad_flags,
+            toc_header(0, 1, header_size + 10, bad_flags.len()),
+            0,
+            1,
+            "unsupported entry flags",
+        );
+    }
+
+    #[test]
+    fn parse_toc_entries_validates_entry_paths() {
+        let header_size = u64::try_from(HEADER_SIZE).unwrap();
+
+        // Corrupt path length exceeding TOC length.
+        let mut bad_path_len = encode_toc_entry(b"a.txt", 0, header_size, 10, 10);
+        bad_path_len[0..4].copy_from_slice(&9999_u32.to_le_bytes());
+        assert_toc_err(
+            &bad_path_len,
+            toc_header(0, 1, header_size + 10, bad_path_len.len()),
+            0,
+            1,
+            "corrupt path length",
+        );
+
+        // Non-UTF-8 entry path.
+        let non_utf8 = encode_toc_entry(&[0xff, 0xfe], 0, header_size, 10, 10);
+        assert_toc_err(
+            &non_utf8,
+            toc_header(0, 1, header_size + 10, non_utf8.len()),
+            0,
+            1,
+            "non-UTF-8 entry path",
+        );
+
+        // Traversal, empty, and non-canonical paths.
+        for bad_path in [
+            b"../secret.txt".as_slice(),
+            b"".as_slice(),
+            b"a\\b.txt".as_slice(),
+        ] {
+            let entry = encode_toc_entry(bad_path, 0, header_size, 10, 10);
+            assert_toc_err(
+                &entry,
+                toc_header(0, 1, header_size + 10, entry.len()),
+                0,
+                1,
+                "invalid entry path",
+            );
+        }
+
+        // Entry belonging to a different bucket.
+        let two_buckets = NonZeroUsize::new(2).unwrap();
+        let wrong_bucket = 1 - bucket_for_path("a.txt", two_buckets);
+        let wrong_entry = encode_toc_entry(b"a.txt", 0, header_size, 10, 10);
+        assert_toc_err(
+            &wrong_entry,
+            toc_header(0, 1, header_size + 10, wrong_entry.len()),
+            wrong_bucket,
+            2,
+            "does not belong in bucket",
+        );
+    }
+
+    #[test]
+    fn parse_toc_entries_validates_entry_metadata() {
+        let header_size = u64::try_from(HEADER_SIZE).unwrap();
+
+        // Payload offset inside the header.
+        let inside_header = encode_toc_entry(b"a.txt", 0, header_size - 1, 10, 10);
+        assert_toc_err(
+            &inside_header,
+            toc_header(0, 1, header_size + 20, inside_header.len()),
+            0,
+            1,
+            "payload range is out of bounds",
+        );
+
+        // Payload extends past `toc_offset`.
+        let past_toc = encode_toc_entry(b"a.txt", 0, header_size, 11, 11);
+        assert_toc_err(
+            &past_toc,
+            toc_header(0, 1, header_size + 10, past_toc.len()),
+            0,
+            1,
+            "payload range is out of bounds",
+        );
+
+        // `offset + stored_len` overflows `u64`.
+        let offset_overflow = encode_toc_entry(b"a.txt", 0, u64::MAX - 4, 10, 10);
+        assert_toc_err(
+            &offset_overflow,
+            toc_header(0, 1, u64::MAX, offset_overflow.len()),
+            0,
+            1,
+            "payload range is out of bounds",
+        );
+
+        // Encrypted entry shorter than AEAD tag (compressed and uncompressed).
+        for entry_flags in [0, ENTRY_FLAG_COMPRESSED] {
+            let short_enc =
+                encode_toc_entry(b"a.txt", entry_flags, header_size, AEAD_TAG_SIZE - 1, 0);
+            assert_toc_err(
+                &short_enc,
+                toc_header(
+                    HEADER_FLAG_ENCRYPTED,
+                    1,
+                    header_size + AEAD_TAG_SIZE,
+                    short_enc.len(),
+                ),
+                0,
+                1,
+                "shorter than AEAD tag",
+            );
+        }
+
+        // Uncompressed unencrypted length mismatch.
+        let plain_mismatch = encode_toc_entry(b"a.txt", 0, header_size, 10, 9);
+        assert_toc_err(
+            &plain_mismatch,
+            toc_header(0, 1, header_size + 10, plain_mismatch.len()),
+            0,
+            1,
+            "length mismatch",
+        );
+
+        // Uncompressed encrypted length mismatch (`stored_len != raw_len + AEAD_TAG_SIZE`).
+        let enc_mismatch = encode_toc_entry(b"a.txt", 0, header_size, AEAD_TAG_SIZE + 10, 9);
+        assert_toc_err(
+            &enc_mismatch,
+            toc_header(
+                HEADER_FLAG_ENCRYPTED,
+                1,
+                header_size + AEAD_TAG_SIZE + 10,
+                enc_mismatch.len(),
+            ),
+            0,
+            1,
+            "length mismatch",
+        );
+
+        // Uncompressed encrypted `raw_len + AEAD_TAG_SIZE` overflow.
+        let enc_raw_overflow = encode_toc_entry(b"a.txt", 0, header_size, AEAD_TAG_SIZE, u64::MAX);
+        assert_toc_err(
+            &enc_raw_overflow,
+            toc_header(
+                HEADER_FLAG_ENCRYPTED,
+                1,
+                header_size + AEAD_TAG_SIZE,
+                enc_raw_overflow.len(),
+            ),
+            0,
+            1,
+            "length mismatch",
+        );
     }
 }
