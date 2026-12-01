@@ -1,1 +1,1 @@
-# Bevy Exteral Assets
+# Bevy External Assets
