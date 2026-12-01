@@ -55,8 +55,8 @@ struct WrittenEntry<'a> {
 ///
 /// # Errors
 ///
-/// Returns an [`io::Error`] if `assets_dir` is not a readable directory or contains an invalid
-/// non-UTF-8 relative path.
+/// Returns an [`io::Error`] if `assets_dir` is not a readable directory, contains a directory
+/// symlink cycle, or contains an invalid non-UTF-8 relative path.
 pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<PathBuf>)> {
     if !assets_dir.is_dir() {
         return Err(io::Error::new(
@@ -65,9 +65,20 @@ pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<Pa
         ));
     }
 
+    // Seed with root and all ancestors so symlinks to `.`, `..`, or `/` fail on the first hop.
+    let mut ancestors: HashSet<PathBuf> = fs::canonicalize(assets_dir)?
+        .ancestors()
+        .map(Path::to_path_buf)
+        .collect();
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    visit_dir(assets_dir, assets_dir, &mut dirs, &mut files)?;
+    visit_dir(
+        assets_dir,
+        assets_dir,
+        &mut ancestors,
+        &mut dirs,
+        &mut files,
+    )?;
     dirs.sort();
     files.sort_by(|a, b| a.norm_path.cmp(&b.norm_path));
 
@@ -77,14 +88,34 @@ pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<Pa
 fn visit_dir(
     root: &Path,
     dir: &Path,
+    ancestors: &mut HashSet<PathBuf>,
     dirs: &mut Vec<PathBuf>,
     files: &mut Vec<SourceAsset>,
 ) -> io::Result<()> {
     dirs.push(dir.to_path_buf());
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            visit_dir(root, &path, dirs, files)?;
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        let is_dir = if file_type.is_symlink() {
+            fs::metadata(&path)?.is_dir()
+        } else {
+            file_type.is_dir()
+        };
+        if is_dir {
+            let canonical = fs::canonicalize(&path)?;
+            if !ancestors.insert(canonical.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "symlink cycle detected in assets directory: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            let result = visit_dir(root, &path, ancestors, dirs, files);
+            ancestors.remove(&canonical);
+            result?;
         } else {
             let rel = path.strip_prefix(root).map_err(|err| {
                 io::Error::new(
@@ -649,5 +680,84 @@ mod tests {
         assert_eq!(fs::read(&colliding).unwrap(), b"sentinel");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    mod symlink_tests {
+        use std::os::unix::fs::symlink;
+
+        use super::*;
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(label: &str) -> io::Result<Self> {
+                let path = std::env::temp_dir().join(format!(
+                    "bevy_exto_assets_{label}_{}",
+                    process::id()
+                ));
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path)?;
+                Ok(Self(path))
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn collect_assets_rejects_self_and_parent_symlink_cycles() -> io::Result<()> {
+            for (label, target) in [("self_loop", "."), ("parent_loop", "..")] {
+                let base = TempDir::new(label)?;
+                let assets = base.0.join("assets");
+                fs::create_dir_all(&assets)?;
+                fs::write(assets.join("hello.txt"), b"hi")?;
+                symlink(target, assets.join("loop"))?;
+
+                let Err(err) = collect_assets(&assets) else {
+                    return Err(io::Error::other(format!("expected cycle error for {label}")));
+                };
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn collect_assets_rejects_mutual_symlink_cycle() -> io::Result<()> {
+            let base = TempDir::new("mutual_loop")?;
+            let assets = base.0.join("assets");
+            let a = assets.join("a");
+            let b = assets.join("b");
+            fs::create_dir_all(&a)?;
+            fs::create_dir_all(&b)?;
+            symlink("../b", a.join("to_b"))?;
+            symlink("../a", b.join("to_a"))?;
+
+            let Err(err) = collect_assets(&assets) else {
+                return Err(io::Error::other("expected mutual cycle error"));
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            Ok(())
+        }
+
+        #[test]
+        fn collect_assets_allows_non_cyclic_shared_symlink_targets() -> io::Result<()> {
+            let base = TempDir::new("shared_symlink")?;
+            let shared = base.0.join("shared");
+            let assets = base.0.join("assets");
+            fs::create_dir_all(&shared)?;
+            fs::create_dir_all(&assets)?;
+            fs::write(shared.join("tex.bin"), b"pixels")?;
+            symlink(&shared, assets.join("a"))?;
+            symlink(&shared, assets.join("b"))?;
+
+            let (files, _dirs) = collect_assets(&assets)?;
+            let paths: Vec<&str> = files.iter().map(|f| f.norm_path.as_str()).collect();
+            assert_eq!(paths, vec!["a/tex.bin", "b/tex.bin"]);
+            Ok(())
+        }
     }
 }
