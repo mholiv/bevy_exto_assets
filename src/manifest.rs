@@ -2,6 +2,7 @@
 //! `[workspace.metadata.bevy_exto_assets]`.
 
 use std::{
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
 };
@@ -66,14 +67,23 @@ impl Default for RawManifestFields<'_> {
     }
 }
 
-/// Walks up from Cargo's `OUT_DIR` to locate the consuming project root containing `Cargo.toml`.
-pub fn find_project_root(out_dir: &Path) -> Option<PathBuf> {
-    out_dir
+/// Locates the consuming project root containing `Cargo.toml` from Cargo's profile output
+/// directory (`<target_dir>/[<triple>/]<profile>`), falling back to an absolute `BEVY_ASSET_ROOT`.
+pub fn find_project_root(profile_dir: &Path, asset_root: Option<&OsStr>) -> Option<PathBuf> {
+    profile_dir
         .ancestors()
-        .filter(|ancestor| ancestor.file_name().is_some_and(|name| name == "target"))
-        .filter_map(Path::parent)
-        .find(|parent| parent.join("Cargo.toml").is_file())
+        .skip(1)
+        .take(3)
+        .find(|dir| dir.join("Cargo.toml").is_file())
         .map(Path::to_path_buf)
+        .or_else(|| {
+            asset_root
+                .filter(|raw| !raw.is_empty())
+                .map(PathBuf::from)
+                // A dependency's `build.rs` runs with cwd = its own manifest dir, so relative
+                // paths like `.` would falsely match this crate's own `Cargo.toml`.
+                .filter(|dir| dir.is_absolute() && dir.join("Cargo.toml").is_file())
+        })
 }
 
 /// Parses `bevy_exto_assets` metadata from a `Cargo.toml` string.
@@ -587,23 +597,63 @@ mod tests {
     }
 
     #[test]
-    fn find_project_root_requires_cargo_toml_in_target_parent() {
+    fn find_project_root_handles_custom_targets_and_asset_root_fallback() {
         let base =
             std::env::temp_dir().join(format!("bevy_exto_assets_find_root_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
 
         let repo = base.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let member = repo.join("crates/game");
+        let no_manifest = base.join("empty");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::create_dir_all(&no_manifest).unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/game\"]\n",
+        )
+        .unwrap();
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"game\"\n").unwrap();
 
-        let standard_out = repo.join("target/debug/build/bevy_exto_assets-abc/out");
-        assert_eq!(find_project_root(&standard_out), Some(repo.clone()));
+        // Standard, profile-named-target, custom in-repo target dir, cross-compile, nested, and `.` target dir.
+        for profile_dir in [
+            repo.join("target/debug"),
+            repo.join("target/target"),
+            repo.join("target-win/debug"),
+            repo.join("target/x86_64-pc-windows-gnu/release"),
+            repo.join("target-win/x86_64-pc-windows-gnu/release"),
+            repo.join("target/rust-analyzer/debug"),
+            repo.join("debug"),
+        ] {
+            assert_eq!(
+                find_project_root(&profile_dir, None),
+                Some(repo.clone()),
+                "failed for {}",
+                profile_dir.display()
+            );
+        }
 
-        let profile_target_out = repo.join("target/target/build/bevy_exto_assets-abc/out");
-        assert_eq!(find_project_root(&profile_target_out), Some(repo));
+        // Workspace root from profile_dir takes precedence over a member BEVY_ASSET_ROOT.
+        assert_eq!(
+            find_project_root(&repo.join("target/debug"), Some(member.as_os_str())),
+            Some(repo.clone())
+        );
 
-        let shared_cache_out = base.join("cache/target/debug/build/bevy_exto_assets-abc/out");
-        assert_eq!(find_project_root(&shared_cache_out), None);
+        // External target dir falls back only to a non-empty absolute BEVY_ASSET_ROOT with Cargo.toml.
+        let shared_cache = base.join("cache/target/debug");
+        assert_eq!(find_project_root(&shared_cache, None), None);
+        assert_eq!(find_project_root(&shared_cache, Some(OsStr::new(""))), None);
+        assert_eq!(
+            find_project_root(&shared_cache, Some(OsStr::new("."))),
+            None
+        );
+        assert_eq!(
+            find_project_root(&shared_cache, Some(no_manifest.as_os_str())),
+            None
+        );
+        assert_eq!(
+            find_project_root(&shared_cache, Some(repo.as_os_str())),
+            Some(repo)
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

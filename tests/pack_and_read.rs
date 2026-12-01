@@ -763,12 +763,28 @@ fn parallel_pack_into_same_output_dir_does_not_clobber_buckets() {
     write_asset(&assets, "nested/c.txt", b"concurrent bucket test");
 
     let cfg = ExtoConfig::new(2, "gamedat", &out).unwrap();
+    let stale_wide_cfg = ExtoConfig::new(5, "gamedat", &out).unwrap();
+    let stale_ext_cfg = ExtoConfig::new(2, "old", &out).unwrap();
     let worker_count = 6_usize;
 
     for _round in 0..4 {
         let _ = fs::remove_dir_all(&out);
+        // Seed stale buckets from a previous extension and larger bucket count (5 stale files:
+        // 0.old, 1.old, 2.gamedat, 3.gamedat, 4.gamedat).
+        pack(&assets, &stale_ext_cfg).unwrap();
+        let seed_wide = pack(&assets, &stale_wide_cfg).unwrap();
+        assert_eq!(seed_wide.removed_stale, 2);
+        // Re-create old-extension EXTO files alongside the extra buckets so both stale kinds race.
+        for idx in 0..2 {
+            fs::copy(
+                out.join(format!("{idx}.gamedat")),
+                out.join(format!("{idx}.old")),
+            )
+            .unwrap();
+        }
+
         let barrier = std::sync::Barrier::new(worker_count);
-        std::thread::scope(|scope| {
+        let total_removed: usize = std::thread::scope(|scope| {
             let handles = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
@@ -778,10 +794,16 @@ fn parallel_pack_into_same_output_dir_does_not_clobber_buckets() {
                 })
                 .collect::<Vec<_>>();
 
-            for handle in handles {
-                handle.join().unwrap().unwrap();
-            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap().unwrap().removed_stale)
+                .sum()
         });
+        assert_eq!(total_removed, 5);
+
+        for stale in ["0.old", "1.old", "2.gamedat", "3.gamedat", "4.gamedat"] {
+            assert!(!out.join(stale).exists(), "stale bucket {stale} survived");
+        }
 
         let reader = ExtoAssetReader::new(cfg.clone());
         assert_eq!(read_all_bytes(&reader, "a.bin"), payload_a);
@@ -948,6 +970,7 @@ fn encrypted_chunks_reject_mid_stream_tampering_swapping_and_empty_tampering() {
         // Chunk 0 authenticated cleanly; tampered chunk 1 must never be appended.
         assert_eq!(out_buf.len(), 64 * 1024);
     });
+    drop(reader);
 
     // 2. Swap chunk 0 and chunk 1: fails chunk-index AAD authentication on the first chunk.
     let mut swapped = orig;
@@ -986,4 +1009,104 @@ fn encrypted_chunks_reject_mid_stream_tampering_swapping_and_empty_tampering() {
         let mut out_buf = Vec::new();
         assert!(handle.read_to_end(&mut out_buf).await.is_err());
     });
+}
+
+fn verify_concurrent_shared_bucket_reads(cfg: &ExtoConfig, assets: &Path) {
+    let entries = [
+        ("first.bin", pseudo_random_bytes(140 * 1024 + 13, 11)),
+        ("second.bin", pseudo_random_bytes(70 * 1024 + 7, 22)),
+        ("third.bin", b"small-concurrent-payload".to_vec()),
+    ];
+    for (name, bytes) in &entries {
+        write_asset(assets, name, bytes);
+    }
+
+    pack(assets, cfg).unwrap();
+    let reader = ExtoAssetReader::open(cfg.clone()).unwrap();
+
+    // Many simultaneously open reader handles share the single bucket file handle.
+    block_on(async {
+        let mut open_handles = Vec::with_capacity(300);
+        for i in 0..300_usize {
+            let (name, _) = &entries[i % entries.len()];
+            open_handles.push((
+                i % entries.len(),
+                reader.read(Path::new(name)).await.unwrap(),
+            ));
+        }
+        for (idx, mut handle) in open_handles {
+            let mut buf = Vec::new();
+            handle.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, entries[idx].1);
+        }
+    });
+
+    // Multi-threaded interleaved positional reads and seeks on the same bucket.
+    let worker_count = 8_usize;
+    let barrier = std::sync::Barrier::new(worker_count);
+    std::thread::scope(|scope| {
+        let handles = (0..worker_count)
+            .map(|worker| {
+                let reader = &reader;
+                let entries = &entries;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    block_on(async {
+                        for round in 0..8_usize {
+                            let (name, expected) = &entries[(worker + round) % entries.len()];
+                            let mut h = reader.read(Path::new(name)).await.unwrap();
+                            let seek_pos = (worker * 13_107 + round * 4_099) % expected.len();
+                            let seekable = h.seekable().unwrap();
+                            seekable
+                                .seek(SeekFrom::Start(u64::try_from(seek_pos).unwrap()))
+                                .await
+                                .unwrap();
+                            let mut tail = Vec::new();
+                            seekable.read_to_end(&mut tail).await.unwrap();
+                            assert_eq!(tail, expected[seek_pos..]);
+                        }
+                    });
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+
+    // On Unix, atomic bucket replacement leaves an already-indexed reader bound to its original
+    // inode so cached TOC offsets stay valid.
+    #[cfg(unix)]
+    {
+        write_asset(assets, "first.bin", b"short-replacement");
+        write_asset(assets, "second.bin", b"also-replaced");
+        pack(assets, cfg).unwrap();
+        for (name, original) in &entries {
+            assert_eq!(read_all_bytes(&reader, name), *original);
+        }
+    }
+}
+
+#[test]
+fn concurrent_readers_share_bucket_handle_and_seek_independently() {
+    let tmp_plain = TempDir::new("concurrent_plain");
+    let cfg_plain = ExtoConfig::new(1, "gamedat", tmp_plain.path().join("out"))
+        .unwrap()
+        .with_compression(Compression::None)
+        .unwrap();
+    verify_concurrent_shared_bucket_reads(&cfg_plain, &tmp_plain.path().join("assets"));
+
+    #[cfg(feature = "encryption")]
+    {
+        let tmp_enc = TempDir::new("concurrent_enc");
+        let cfg_enc = ExtoConfig::new(1, "gamedat", tmp_enc.path().join("out"))
+            .unwrap()
+            .with_compression(Compression::None)
+            .unwrap()
+            .with_encryption(Encryption::AesGcmSiv(key_a()))
+            .unwrap();
+        verify_concurrent_shared_bucket_reads(&cfg_enc, &tmp_enc.path().join("assets"));
+    }
 }

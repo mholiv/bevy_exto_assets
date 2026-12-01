@@ -3,7 +3,9 @@
 //! the resolved settings as compile-time constants into `OUT_DIR`.
 
 use std::{
-    env, fs, io,
+    env,
+    ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -46,6 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    println!("cargo::rerun-if-env-changed=BEVY_ASSET_ROOT");
+    let asset_root_env = env::var_os("BEVY_ASSET_ROOT");
+
     let profile_dir = find_profile_dir(&out_dir).ok_or_else(|| {
         io::Error::other(format!(
             "could not determine Cargo profile output directory from OUT_DIR: {}",
@@ -53,15 +58,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
     })?;
 
-    let Some(project_root) = manifest::find_project_root(&out_dir) else {
-        println!(
-            "cargo::warning=bevy_exto_assets could not locate project root from OUT_DIR; skipping asset packing and using default settings"
-        );
-        let default_config =
-            ExtoConfig::new(DEFAULT_BUCKETS, DEFAULT_EXTENSION, DEFAULT_OUTPUT_DIR)?;
-        emit_baked_config(&out_dir, &default_config, true)?;
-        return Ok(());
-    };
+    let project_root = manifest::find_project_root(&profile_dir, asset_root_env.as_deref())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "bevy_exto_assets could not locate project Cargo.toml from Cargo output directory {}; \
+                     when using an external CARGO_TARGET_DIR, set BEVY_ASSET_ROOT to the absolute project root \
+                     (or configure `[env] BEVY_ASSET_ROOT = {{ value = \"\", relative = true }}` in .cargo/config.toml)",
+                    profile_dir.display()
+                ),
+            )
+        })?;
 
     let manifest_path = project_root.join("Cargo.toml");
     println!("cargo::rerun-if-changed={}", manifest_path.display());
@@ -81,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     emit_baked_config(&out_dir, &config, manifest_cfg.embed_key)?;
 
-    let Some(assets_dir) = resolve_assets_dir(&project_root) else {
+    let Some(assets_dir) = resolve_assets_dir(&project_root, asset_root_env.as_deref()) else {
         return Ok(());
     };
 
@@ -235,24 +243,20 @@ fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn resolve_assets_dir(project_root: &Path) -> Option<PathBuf> {
+fn resolve_assets_dir(project_root: &Path, asset_root_env: Option<&OsStr>) -> Option<PathBuf> {
     // Mirror Bevy's `FileAssetReader::get_base_path()` env resolution (`BEVY_ASSET_ROOT`, then
     // consuming project root) and default folders (`imported_assets/Default`, then `assets`).
-    println!("cargo::rerun-if-env-changed=BEVY_ASSET_ROOT");
-
-    let asset_root = env::var_os("BEVY_ASSET_ROOT")
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || project_root.to_path_buf(),
-            |raw| {
-                let path = PathBuf::from(raw);
-                if path.is_absolute() {
-                    path
-                } else {
-                    project_root.join(path)
-                }
-            },
-        );
+    let asset_root = asset_root_env.filter(|v| !v.is_empty()).map_or_else(
+        || project_root.to_path_buf(),
+        |raw| {
+            let path = PathBuf::from(raw);
+            if path.is_absolute() {
+                path
+            } else {
+                project_root.join(path)
+            }
+        },
+    );
 
     let imported_root = asset_root.join("imported_assets");
     let imported = imported_root.join("Default");

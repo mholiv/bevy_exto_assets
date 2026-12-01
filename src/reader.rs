@@ -40,11 +40,21 @@ struct EntryMeta {
     raw_len: u64,
 }
 
+#[cfg(any(unix, windows))]
+type BucketFile = Arc<File>;
+#[cfg(not(any(unix, windows)))]
+type BucketFile = Arc<std::sync::Mutex<File>>;
+
+#[derive(Debug)]
+struct BucketData {
+    file: BucketFile,
+    digest: [u8; 32],
+    entries: HashMap<String, EntryMeta>,
+}
+
 #[derive(Debug)]
 struct BucketIndex {
-    bucket_paths: Vec<PathBuf>,
-    bucket_digests: Vec<[u8; 32]>,
-    buckets: Vec<HashMap<String, EntryMeta>>,
+    buckets: Vec<BucketData>,
     dirs: HashMap<String, Vec<PathBuf>>,
     cipher: Option<BucketCipher>,
 }
@@ -130,20 +140,14 @@ impl ExtoAssetReader {
     ) -> Result<ExtoReader, AssetReaderError> {
         let index = self.get_index()?;
         let bucket_idx = bucket_for_path(normalized_path, self.config.buckets());
-        let meta = index
+        let bucket = index
             .buckets
             .get(bucket_idx)
-            .and_then(|entries| entries.get(normalized_path))
+            .ok_or_else(|| AssetReaderError::NotFound(requested_path.to_path_buf()))?;
+        let meta = bucket
+            .entries
+            .get(normalized_path)
             .copied()
-            .ok_or_else(|| AssetReaderError::NotFound(requested_path.to_path_buf()))?;
-
-        let bucket_path = index
-            .bucket_paths
-            .get(bucket_idx)
-            .ok_or_else(|| AssetReaderError::NotFound(requested_path.to_path_buf()))?;
-        let bucket_digest = index
-            .bucket_digests
-            .get(bucket_idx)
             .ok_or_else(|| AssetReaderError::NotFound(requested_path.to_path_buf()))?;
 
         let compressed = meta.flags & ENTRY_FLAG_COMPRESSED != 0;
@@ -154,13 +158,13 @@ impl ExtoAssetReader {
             )));
         }
 
-        // shortcut: synchronous std::fs reads on Bevy's IoTaskPool; switch to async-fs if non-blocking I/O is needed on single-threaded runtimes
-        let file = File::open(bucket_path)?;
+        // shortcut: synchronous positional reads on Bevy's IoTaskPool; switch to async-fs if non-blocking I/O is needed on single-threaded runtimes
+        let file = Arc::clone(&bucket.file);
 
         if let Some(cipher) = index.cipher.as_ref() {
             let entry_cipher = cipher.entry_cipher(
                 bucket_idx,
-                bucket_digest,
+                &bucket.digest,
                 normalized_path,
                 meta.flags,
                 meta.raw_len,
@@ -175,7 +179,7 @@ impl ExtoAssetReader {
             }
             Ok(ExtoReader::Encrypted(Box::new(decrypted)))
         } else {
-            let plain = BoundedFileReader::new(file, meta.offset, meta.stored_len)?;
+            let plain = BoundedFileReader::new(file, meta.offset, meta.stored_len);
             #[cfg(feature = "compression")]
             if compressed {
                 return Ok(ExtoReader::CompressedPlain(Box::new(
@@ -282,31 +286,24 @@ impl Reader for ExtoReader {
 }
 
 struct BoundedFileReader {
-    file: File,
+    file: BucketFile,
     start: u64,
     len: u64,
     pos: u64,
 }
 
 impl BoundedFileReader {
-    fn new(mut file: File, start: u64, len: u64) -> io::Result<Self> {
-        file.seek(SeekFrom::Start(start))?;
-        Ok(Self {
+    const fn new(file: BucketFile, start: u64, len: u64) -> Self {
+        Self {
             file,
             start,
             len,
             pos: 0,
-        })
+        }
     }
 
     fn seek_pos(&mut self, style: SeekFrom) -> io::Result<u64> {
         let next = resolve_seek(self.pos, self.len, style)?;
-        if next <= self.len {
-            let abs = self.start.checked_add(next).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "seek position overflow")
-            })?;
-            self.file.seek(SeekFrom::Start(abs))?;
-        }
         self.pos = next;
         Ok(next)
     }
@@ -322,7 +319,11 @@ impl Read for BoundedFileReader {
         let Some(dst) = buf.get_mut(..max_read) else {
             return Ok(0);
         };
-        let n = self.file.read(dst)?;
+        let abs = self
+            .start
+            .checked_add(self.pos)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read position overflow"))?;
+        let n = read_at(&self.file, dst, abs)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -363,7 +364,7 @@ impl Reader for BoundedFileReader {
 }
 
 struct ChunkedDecryptReader {
-    file: File,
+    file: BucketFile,
     cipher: EntryCipher,
     start: u64,
     stored_len: u64,
@@ -375,7 +376,7 @@ struct ChunkedDecryptReader {
 }
 
 impl ChunkedDecryptReader {
-    fn new(file: File, cipher: EntryCipher, start: u64, stored_len: u64) -> io::Result<Self> {
+    fn new(file: BucketFile, cipher: EntryCipher, start: u64, stored_len: u64) -> io::Result<Self> {
         let (chunk_count, plain_len) = encrypted_entry_layout(stored_len).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -435,9 +436,8 @@ impl ChunkedDecryptReader {
             )
         })?;
 
-        self.file.seek(SeekFrom::Start(abs_offset))?;
         self.chunk_buf.resize(ct_len, 0);
-        self.file.read_exact(&mut self.chunk_buf)?;
+        read_exact_at(&self.file, &mut self.chunk_buf, abs_offset)?;
         self.cipher
             .decrypt_chunk_in_place(chunk_idx, is_final, &mut self.chunk_buf)?;
         self.loaded_chunk = Some(chunk_idx);
@@ -516,6 +516,62 @@ impl Reader for ChunkedDecryptReader {
     }
 }
 
+fn into_bucket_file(file: File) -> BucketFile {
+    #[cfg(any(unix, windows))]
+    {
+        Arc::new(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Arc::new(std::sync::Mutex::new(file))
+    }
+}
+
+fn read_at(file: &BucketFile, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file.as_ref(), buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        // Safe for concurrent reads on a synchronous handle: Windows serializes I/O on the handle
+        // and honors OVERLAPPED's explicit offset; no relative read/seek runs after TOC loading.
+        std::os::windows::fs::FileExt::seek_read(file.as_ref(), buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut guard = file
+            .lock()
+            .map_err(|_| io::Error::other("bucket file lock poisoned"))?;
+        guard.seek(SeekFrom::Start(offset))?;
+        guard.read(buf)
+    }
+}
+
+fn read_exact_at(file: &BucketFile, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match read_at(file, buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "bucket file truncated while reading asset",
+                ));
+            }
+            Ok(n) => {
+                buf = buf.get_mut(n..).unwrap_or_default();
+                offset = offset
+                    .checked_add(u64::try_from(n).unwrap_or(u64::MAX))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "read position overflow")
+                    })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn resolve_seek(pos: u64, len: u64, style: SeekFrom) -> io::Result<u64> {
     let invalid = || {
         io::Error::new(
@@ -547,23 +603,15 @@ fn load_index(config: &ExtoConfig) -> io::Result<BucketIndex> {
     };
 
     let dir = resolve_bucket_dir(config.output_dir())?;
-    let count = config.buckets().get();
-    let mut bucket_paths = Vec::with_capacity(count);
-    let mut bucket_digests = Vec::with_capacity(count);
-    let mut buckets = Vec::with_capacity(count);
-
-    for idx in 0..count {
-        let path = config.bucket_path_in(&dir, idx);
-        let (digest, entries) = read_bucket_toc(&path, idx, config.buckets(), cipher.as_ref())?;
-        bucket_paths.push(path);
-        bucket_digests.push(digest);
-        buckets.push(entries);
-    }
+    let buckets = (0..config.buckets().get())
+        .map(|idx| {
+            let path = config.bucket_path_in(&dir, idx);
+            read_bucket_toc(&path, idx, config.buckets(), cipher.as_ref())
+        })
+        .collect::<io::Result<Vec<_>>>()?;
 
     let dirs = build_directory_index(&buckets);
     Ok(BucketIndex {
-        bucket_paths,
-        bucket_digests,
         buckets,
         dirs,
         cipher,
@@ -642,7 +690,7 @@ fn read_bucket_toc(
     expected_bucket: usize,
     total_buckets: NonZeroUsize,
     cipher: Option<&BucketCipher>,
-) -> io::Result<([u8; 32], HashMap<String, EntryMeta>)> {
+) -> io::Result<BucketData> {
     let mut file = File::open(path).map_err(|err| {
         io::Error::new(
             err.kind(),
@@ -674,7 +722,11 @@ fn read_bucket_toc(
     )?;
     let entries = parse_toc_entries(&toc_plain, path, header, expected_bucket, total_buckets)?;
 
-    Ok((header.digest, entries))
+    Ok(BucketData {
+        file: into_bucket_file(file),
+        digest: header.digest,
+        entries,
+    })
 }
 
 fn validate_bucket_encryption_mode(
@@ -962,11 +1014,11 @@ const fn read_le_u64(slice: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-fn build_directory_index(buckets: &[HashMap<String, EntryMeta>]) -> HashMap<String, Vec<PathBuf>> {
+fn build_directory_index(buckets: &[BucketData]) -> HashMap<String, Vec<PathBuf>> {
     let mut tree: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     tree.insert(String::new(), BTreeSet::new());
 
-    for path in buckets.iter().flat_map(HashMap::keys) {
+    for path in buckets.iter().flat_map(|bucket| bucket.entries.keys()) {
         if is_excluded_from_dir_listing(path) {
             continue;
         }

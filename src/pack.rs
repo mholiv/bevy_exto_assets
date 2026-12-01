@@ -680,8 +680,11 @@ fn cleanup_stale_buckets(output_dir: &Path, config: &ExtoConfig) -> io::Result<u
             continue;
         }
         if has_exto_magic(&path) {
-            fs::remove_file(&path)?;
-            removed += 1;
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
         }
     }
     Ok(removed)
