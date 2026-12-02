@@ -8,6 +8,12 @@ A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic exte
 - **Streaming low-memory I/O**: packs and reads assets incrementally with bounded buffers (64 KiB encrypted chunks and streaming zstd), avoiding full-file intermediate copies.
 - **Pure-Rust end to end**: no C compiler or FFI dependencies or non rust code in any features.
 
+## Bevy Compatibility
+
+| `bevy` | `bevy_exto_assets` |
+| ------ | ------------------ |
+| 0.20   | 0.1.0              |
+
 ## Configuration
 
 Add an optional `[package.metadata.bevy_exto_assets]` section to your crate's `Cargo.toml` (or `[workspace.metadata.bevy_exto_assets]` in the workspace root `Cargo.toml` for workspaces). All keys are optional:
