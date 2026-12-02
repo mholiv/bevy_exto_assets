@@ -1,5 +1,10 @@
 # Bevy External Assets
 
+![MIT/Apache 2.0](https://img.shields.io/badge/license-MIT%2FApache-blue.svg)
+[![Docs.rs](https://docs.rs/bevy_exto_assets/badge.svg)](https://docs.rs/bevy_exto_assets)
+[![Crates.io](https://img.shields.io/crates/v/bevy_exto_assets.svg)](https://crates.io/crates/bevy_exto_assets)
+[![CI](https://github.com/mholiv/bevy_exto_assets/actions/workflows/ci.yaml/badge.svg)](https://github.com/mholiv/bevy_exto_assets/actions/workflows/ci.yaml)
+
 A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic external bucket files at build time, with optional Zstandard compression and AES-256-GCM-SIV encryption, and reads them on demand through a custom `AssetReader`.
 
 - **Shared build + runtime config** via `Cargo.toml` metadata.
