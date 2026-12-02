@@ -12,7 +12,7 @@ A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic exte
 
 | `bevy` | `bevy_exto_assets` |
 | ------ | ------------------ |
-| 0.20   | 0.1.0              |
+| 0.20   | 0.1                |
 
 ## Configuration
 

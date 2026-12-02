@@ -1,6 +1,6 @@
 [package]
 name = "bevy_exto_assets"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Pure-Rust Bevy plugin that packs assets into deterministic compressed and encrypted external bucket files at build time"
 license = "MIT OR Apache-2.0"
