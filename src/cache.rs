@@ -28,11 +28,7 @@ use object_store::{
     path::Path as ObjectPath,
 };
 
-use crate::{
-    format::FORMAT_VERSION,
-    manifest::{CacheBackendConfig, CacheManifestConfig},
-    pack::PackCache,
-};
+use crate::{format::FORMAT_VERSION, manifest::CacheManifestConfig, pack::PackCache};
 
 const DEFAULT_AWS_BUCKET_ENV: &str = "AWS_BUCKET";
 const DEFAULT_AWS_BUCKET_FALLBACK_ENV: &str = "AWS_BUCKET_NAME";
@@ -116,8 +112,8 @@ impl ObjectStoreCache {
 
     /// Resolves cache settings from `config` using `env_var` for environment variable lookups.
     ///
-    /// Returns `Ok(None)` when the backend's required environment variable is unset (after
-    /// reporting a warning via `warn_fn`).
+    /// Automatically selects AWS S3 when the configured bucket env var is set, otherwise `localfs`
+    /// when `dir_env` is set, and returns `Ok(None)` silently when neither is set.
     ///
     /// # Errors
     ///
@@ -129,21 +125,7 @@ impl ObjectStoreCache {
         env_var: impl Fn(&str) -> Option<String>,
         warn_fn: fn(&str),
     ) -> io::Result<Option<Self>> {
-        let Some(resolved) = resolve_backend(project_root, &config.backend, &env_var)? else {
-            let missing_desc = match &config.backend {
-                CacheBackendConfig::LocalFs { dir_env } => format!("`{dir_env}` is not set"),
-                CacheBackendConfig::Aws(aws) => aws.bucket.as_deref().map_or_else(
-                    || {
-                        format!(
-                            "`{DEFAULT_AWS_BUCKET_ENV}` (or `{DEFAULT_AWS_BUCKET_FALLBACK_ENV}`) is not set"
-                        )
-                    },
-                    |var| format!("`{var}` is not set"),
-                ),
-            };
-            warn_fn(&format!(
-                "cache disabled ({missing_desc}); falling back to local packing"
-            ));
+        let Some(resolved) = resolve_backend(project_root, config, &env_var)? else {
             return Ok(None);
         };
 
@@ -460,87 +442,81 @@ fn build_s3_store(aws: &ResolvedAwsConfig) -> io::Result<Arc<dyn ObjectStore>> {
 
 fn resolve_backend(
     project_root: &Path,
-    backend: &CacheBackendConfig,
+    config: &CacheManifestConfig,
     env_var: &impl Fn(&str) -> Option<String>,
 ) -> io::Result<Option<ResolvedBackend>> {
-    match backend {
-        CacheBackendConfig::LocalFs { dir_env } => {
-            let Some(raw) = env_var(dir_env).filter(|val| !val.trim().is_empty()) else {
-                return Ok(None);
-            };
-            let path = PathBuf::from(raw.trim());
-            let dir = if path.is_absolute() {
-                path
-            } else {
-                project_root.join(path)
-            };
-            Ok(Some(ResolvedBackend::LocalFs { dir }))
+    let aws = &config.aws;
+    if let Some(bucket) = lookup_env(
+        aws.bucket.as_deref(),
+        &[DEFAULT_AWS_BUCKET_ENV, DEFAULT_AWS_BUCKET_FALLBACK_ENV],
+        env_var,
+    ) {
+        let region = lookup_env(
+            aws.region.as_deref(),
+            &[DEFAULT_AWS_REGION_ENV, DEFAULT_AWS_REGION_FALLBACK_ENV],
+            env_var,
+        );
+        let access_key_id = lookup_env(
+            aws.access_key_id.as_deref(),
+            &[DEFAULT_AWS_ACCESS_KEY_ID_ENV],
+            env_var,
+        );
+        let secret_access_key = lookup_env(
+            aws.secret_access_key.as_deref(),
+            &[DEFAULT_AWS_SECRET_ACCESS_KEY_ENV],
+            env_var,
+        );
+        if access_key_id.is_some() != secret_access_key.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AWS cache credentials require both access key ID and secret access key to be set",
+            ));
         }
-        CacheBackendConfig::Aws(aws) => {
-            let Some(bucket) = lookup_env(
-                aws.bucket.as_deref(),
-                &[DEFAULT_AWS_BUCKET_ENV, DEFAULT_AWS_BUCKET_FALLBACK_ENV],
-                env_var,
-            ) else {
-                return Ok(None);
-            };
+        let session_token = lookup_env(
+            aws.session_token.as_deref(),
+            &[DEFAULT_AWS_SESSION_TOKEN_ENV],
+            env_var,
+        );
+        let mut endpoint_defaults =
+            Vec::with_capacity(1 + DEFAULT_AWS_ENDPOINT_FALLBACK_ENVS.len());
+        endpoint_defaults.push(DEFAULT_AWS_ENDPOINT_ENV);
+        endpoint_defaults.extend_from_slice(DEFAULT_AWS_ENDPOINT_FALLBACK_ENVS);
+        let endpoint = lookup_env(aws.endpoint.as_deref(), &endpoint_defaults, env_var);
 
-            let region = lookup_env(
-                aws.region.as_deref(),
-                &[DEFAULT_AWS_REGION_ENV, DEFAULT_AWS_REGION_FALLBACK_ENV],
-                env_var,
-            );
-            let access_key_id = lookup_env(
-                aws.access_key_id.as_deref(),
-                &[DEFAULT_AWS_ACCESS_KEY_ID_ENV],
-                env_var,
-            );
-            let secret_access_key = lookup_env(
-                aws.secret_access_key.as_deref(),
-                &[DEFAULT_AWS_SECRET_ACCESS_KEY_ENV],
-                env_var,
-            );
-            if access_key_id.is_some() != secret_access_key.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "AWS cache credentials require both access key ID and secret access key to be set",
-                ));
-            }
-            let session_token = lookup_env(
-                aws.session_token.as_deref(),
-                &[DEFAULT_AWS_SESSION_TOKEN_ENV],
-                env_var,
-            );
-            let mut endpoint_defaults =
-                Vec::with_capacity(1 + DEFAULT_AWS_ENDPOINT_FALLBACK_ENVS.len());
-            endpoint_defaults.push(DEFAULT_AWS_ENDPOINT_ENV);
-            endpoint_defaults.extend_from_slice(DEFAULT_AWS_ENDPOINT_FALLBACK_ENVS);
-            let endpoint = lookup_env(aws.endpoint.as_deref(), &endpoint_defaults, env_var);
+        let allow_http = match lookup_env(
+            aws.allow_http.as_deref(),
+            &[DEFAULT_AWS_ALLOW_HTTP_ENV],
+            env_var,
+        ) {
+            Some(raw) => parse_env_bool(&raw)?,
+            None => false,
+        };
 
-            let allow_http = match lookup_env(
-                aws.allow_http.as_deref(),
-                &[DEFAULT_AWS_ALLOW_HTTP_ENV],
-                env_var,
-            ) {
-                Some(raw) => parse_env_bool(&raw)?,
-                None => false,
-            };
-
-            Ok(Some(ResolvedBackend::Aws(ResolvedAwsConfig {
-                bucket,
-                region,
-                access_key_id,
-                secret_access_key,
-                session_token,
-                endpoint,
-                allow_http,
-                max_retries: aws.max_retries,
-                retry_timeout: aws.retry_timeout,
-                connect_timeout: aws.connect_timeout,
-                read_timeout: aws.read_timeout,
-            })))
-        }
+        return Ok(Some(ResolvedBackend::Aws(ResolvedAwsConfig {
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            endpoint,
+            allow_http,
+            max_retries: aws.max_retries,
+            retry_timeout: aws.retry_timeout,
+            connect_timeout: aws.connect_timeout,
+            read_timeout: aws.read_timeout,
+        })));
     }
+
+    let Some(raw_dir) = lookup_env(Some(&config.dir_env), &[], env_var) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(raw_dir);
+    let dir = if path.is_absolute() {
+        path
+    } else {
+        project_root.join(path)
+    };
+    Ok(Some(ResolvedBackend::LocalFs { dir }))
 }
 
 fn lookup_env(
@@ -925,28 +901,53 @@ mod tests {
     }
 
     #[test]
-    fn resolve_backend_handles_localfs_paths_and_aws_env_isolation() {
+    fn resolve_backend_auto_detects_from_env_and_precedence() {
         let root = Path::new("/workspace/game");
+        let default_cfg = CacheManifestConfig::default();
 
-        // LocalFs: unset -> None, relative -> joined to project_root, absolute -> kept.
-        let local_cfg = CacheBackendConfig::LocalFs {
-            dir_env: String::from("EXTO_CACHE_DIR"),
-        };
-        assert_eq!(resolve_backend(root, &local_cfg, &|_| None).unwrap(), None);
+        // Neither env var set -> disabled silently (no warnings even with ambient AWS creds).
+        let ambient_only = HashMap::from([
+            ("AWS_ACCESS_KEY_ID", "only-id"),
+            ("AWS_ALLOW_HTTP", "maybe"),
+        ]);
+        assert_eq!(
+            resolve_backend(root, &default_cfg, &|var| {
+                ambient_only.get(var).map(|v| (*v).to_owned())
+            })
+            .unwrap(),
+            None
+        );
+        assert!(
+            ObjectStoreCache::open_with_env(
+                root,
+                &default_cfg,
+                |_| None,
+                |msg| assert!(msg.is_empty(), "unexpected warning: {msg}"),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // LocalFs: relative -> joined to project_root, absolute -> kept; blank AWS_BUCKET falls through.
         for (raw, expected) in [
             (".exto-cache", root.join(".exto-cache")),
             ("/var/cache/exto", PathBuf::from("/var/cache/exto")),
         ] {
-            let got = resolve_backend(root, &local_cfg, &|var| {
-                (var == "EXTO_CACHE_DIR").then(|| raw.to_owned())
+            let env = HashMap::from([
+                ("AWS_BUCKET", "   "),
+                ("AWS_ACCESS_KEY_ID", "only-id"),
+                ("EXTO_CACHE_DIR", raw),
+            ]);
+            let got = resolve_backend(root, &default_cfg, &|var| {
+                env.get(var).map(|v| (*v).to_owned())
             })
             .unwrap();
             assert_eq!(got, Some(ResolvedBackend::LocalFs { dir: expected }));
         }
 
-        // AWS defaults read standard AWS fallback names.
-        let aws_default = CacheBackendConfig::Aws(AwsCacheConfig::default());
-        let env_defaults = HashMap::from([
+        // AWS takes precedence over LocalFs when both are set, using standard AWS fallback names.
+        let env_both = HashMap::from([
+            ("EXTO_CACHE_DIR", ".exto-cache"),
             ("AWS_BUCKET_NAME", "game-cache"),
             ("AWS_DEFAULT_REGION", "eu-west-1"),
             ("AWS_ACCESS_KEY_ID", "AKIA_TEST"),
@@ -956,8 +957,8 @@ mod tests {
             ("AWS_ALLOW_HTTP", "true"),
         ]);
         assert_eq!(
-            resolve_backend(root, &aws_default, &|var| {
-                env_defaults.get(var).map(|v| (*v).to_owned())
+            resolve_backend(root, &default_cfg, &|var| {
+                env_both.get(var).map(|v| (*v).to_owned())
             })
             .unwrap(),
             Some(ResolvedBackend::Aws(ResolvedAwsConfig {
@@ -975,20 +976,40 @@ mod tests {
             }))
         );
 
-        // Custom AWS env var names never fall back to ambient AWS_* values.
-        let aws_custom = CacheBackendConfig::Aws(AwsCacheConfig {
-            bucket: Some(String::from("CUSTOM_BUCKET")),
-            region: Some(String::from("CUSTOM_REGION")),
-            access_key_id: Some(String::from("CUSTOM_KEY")),
-            secret_access_key: Some(String::from("CUSTOM_SECRET")),
-            session_token: Some(String::from("CUSTOM_TOKEN")),
-            endpoint: Some(String::from("CUSTOM_ENDPOINT")),
-            allow_http: Some(String::from("CUSTOM_HTTP")),
-            max_retries: 4,
-            retry_timeout: Duration::from_secs(20),
-            connect_timeout: Duration::from_secs(3),
-            read_timeout: Duration::from_secs(60),
-        });
+        // Half-configured credentials and invalid allow_http fail clearly when AWS is active.
+        for bad_env in [
+            HashMap::from([("AWS_BUCKET", "b"), ("AWS_ACCESS_KEY_ID", "only-id")]),
+            HashMap::from([("AWS_BUCKET", "b"), ("AWS_ALLOW_HTTP", "maybe")]),
+        ] {
+            assert!(
+                resolve_backend(root, &default_cfg, &|var| {
+                    bad_env.get(var).map(|v| (*v).to_owned())
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_backend_isolates_custom_env_overrides() {
+        let root = Path::new("/workspace/game");
+        let custom_cfg = CacheManifestConfig {
+            prefix: None,
+            dir_env: String::from("CUSTOM_DIR"),
+            aws: AwsCacheConfig {
+                bucket: Some(String::from("CUSTOM_BUCKET")),
+                region: Some(String::from("CUSTOM_REGION")),
+                access_key_id: Some(String::from("CUSTOM_KEY")),
+                secret_access_key: Some(String::from("CUSTOM_SECRET")),
+                session_token: Some(String::from("CUSTOM_TOKEN")),
+                endpoint: Some(String::from("CUSTOM_ENDPOINT")),
+                allow_http: Some(String::from("CUSTOM_HTTP")),
+                max_retries: 4,
+                retry_timeout: Duration::from_secs(20),
+                connect_timeout: Duration::from_secs(3),
+                read_timeout: Duration::from_secs(60),
+            },
+        };
         let ambient_plus_bucket = HashMap::from([
             ("CUSTOM_BUCKET", "isolated-bucket"),
             ("AWS_BUCKET", "ambient-bucket"),
@@ -998,9 +1019,10 @@ mod tests {
             ("AWS_SESSION_TOKEN", "AMBIENT_TOKEN"),
             ("AWS_ENDPOINT_URL_S3", "https://ambient.example"),
             ("AWS_ALLOW_HTTP", "true"),
+            ("EXTO_CACHE_DIR", ".ambient-cache"),
         ]);
         assert_eq!(
-            resolve_backend(root, &aws_custom, &|var| {
+            resolve_backend(root, &custom_cfg, &|var| {
                 ambient_plus_bucket.get(var).map(|v| (*v).to_owned())
             })
             .unwrap(),
@@ -1019,18 +1041,21 @@ mod tests {
             }))
         );
 
-        // Half-configured credentials and invalid allow_http fail clearly.
-        for bad_env in [
-            HashMap::from([("AWS_BUCKET", "b"), ("AWS_ACCESS_KEY_ID", "only-id")]),
-            HashMap::from([("AWS_BUCKET", "b"), ("AWS_ALLOW_HTTP", "maybe")]),
-        ] {
-            assert!(
-                resolve_backend(root, &aws_default, &|var| {
-                    bad_env.get(var).map(|v| (*v).to_owned())
-                })
-                .is_err()
-            );
-        }
+        // Without CUSTOM_BUCKET, ambient AWS_BUCKET and EXTO_CACHE_DIR are ignored; CUSTOM_DIR works.
+        let custom_local_env = HashMap::from([
+            ("AWS_BUCKET", "ambient-bucket"),
+            ("EXTO_CACHE_DIR", ".ambient-cache"),
+            ("CUSTOM_DIR", "local-cache"),
+        ]);
+        assert_eq!(
+            resolve_backend(root, &custom_cfg, &|var| {
+                custom_local_env.get(var).map(|v| (*v).to_owned())
+            })
+            .unwrap(),
+            Some(ResolvedBackend::LocalFs {
+                dir: root.join("local-cache"),
+            })
+        );
     }
 
     #[test]
@@ -1115,9 +1140,8 @@ mod tests {
     fn open_localfs_spy(root: &Path, prefix: Option<&str>) -> SpyCache {
         let manifest = CacheManifestConfig {
             prefix: prefix.map(str::to_owned),
-            backend: CacheBackendConfig::LocalFs {
-                dir_env: String::from("TEST_CACHE_DIR"),
-            },
+            dir_env: String::from("TEST_CACHE_DIR"),
+            aws: AwsCacheConfig::default(),
         };
         let raw = ObjectStoreCache::open_with_env(
             root,

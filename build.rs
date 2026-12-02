@@ -137,7 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo::rerun-if-changed={}", file.full_path.display());
     }
 
-    let pack_cache = open_build_cache(&project_root, manifest_cfg.cache.as_ref());
+    let pack_cache = open_build_cache(&project_root, &manifest_cfg.cache);
     pack::pack_collected_with_cache(&files, &output_dir, &config, pack_cache.as_deref())?;
 
     Ok(())
@@ -146,12 +146,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(feature = "cache")]
 fn open_build_cache(
     project_root: &Path,
-    cache_cfg: Option<&manifest::CacheManifestConfig>,
+    cache_cfg: &manifest::CacheManifestConfig,
 ) -> Option<Box<dyn pack::PackCache>> {
-    let cfg = cache_cfg?;
     match cache::ObjectStoreCache::open_with_env(
         project_root,
-        cfg,
+        cache_cfg,
         |var| env::var(var).ok(),
         emit_cache_warning,
     ) {
@@ -169,7 +168,7 @@ fn open_build_cache(
 #[cfg(not(feature = "cache"))]
 const fn open_build_cache(
     _project_root: &Path,
-    _cache_cfg: Option<&manifest::CacheManifestConfig>,
+    _cache_cfg: &manifest::CacheManifestConfig,
 ) -> Option<Box<dyn pack::PackCache>> {
     None
 }
