@@ -780,7 +780,7 @@ fn parallel_pack_into_same_output_dir_does_not_clobber_buckets() {
         }
 
         let barrier = std::sync::Barrier::new(worker_count);
-        let total_removed: usize = std::thread::scope(|scope| {
+        let reports: Vec<_> = std::thread::scope(|scope| {
             let handles = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
@@ -792,14 +792,13 @@ fn parallel_pack_into_same_output_dir_does_not_clobber_buckets() {
 
             handles
                 .into_iter()
-                .map(|handle| handle.join().unwrap().unwrap().removed_stale)
-                .sum()
+                .map(|handle| handle.join().unwrap().unwrap())
+                .collect()
         });
+        let total_removed: usize = reports.iter().map(|r| r.removed_stale).sum();
+        let total_rebuilt: usize = reports.iter().map(|r| r.rebuilt_buckets.len()).sum();
         assert_eq!(total_removed, 5);
-
-        for stale in ["0.old", "1.old", "2.gamedat", "3.gamedat", "4.gamedat"] {
-            assert!(!out.join(stale).exists(), "stale bucket {stale} survived");
-        }
+        assert_eq!(total_rebuilt, 2);
 
         let reader = ExtoAssetReader::new(cfg.clone());
         assert_eq!(read_all_bytes(&reader, "a.bin"), payload_a);
@@ -809,12 +808,12 @@ fn parallel_pack_into_same_output_dir_does_not_clobber_buckets() {
             b"concurrent bucket test"
         );
 
-        let leftover_temps = fs::read_dir(&out)
+        let mut remaining: Vec<String> = fs::read_dir(&out)
             .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
-            .count();
-        assert_eq!(leftover_temps, 0);
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["0.gamedat", "1.gamedat"]);
     }
 }
 

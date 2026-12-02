@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashSet,
+    env,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -277,6 +278,7 @@ pub fn pack_collected_with_cache(
     cache: Option<&dyn PackCache>,
 ) -> io::Result<PackReport> {
     fs::create_dir_all(output_dir)?;
+    let pack_lock = lock_output_dir(output_dir)?;
 
     let cipher = match config.encryption() {
         Encryption::None => None,
@@ -314,12 +316,36 @@ pub fn pack_collected_with_cache(
     }
 
     let removed_stale = cleanup_stale_buckets(output_dir, config)?;
+    drop(pack_lock);
     Ok(PackReport {
         rebuilt_buckets,
         skipped_buckets,
         removed_stale,
         total_assets: files.len(),
     })
+}
+
+fn lock_output_dir(output_dir: &Path) -> io::Result<Option<File>> {
+    let canonical = fs::canonicalize(output_dir)?;
+    let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+    // shortcut: leaves a 0-byte lockfile per canonical output_dir in temp_dir (and may collide
+    // across OS users on shared `/tmp` for the same world-writable path); keeps `output_dir` clean
+    // and avoids Unix unlinked-inode / Windows DELETE_PENDING races.
+    let lock_path = env::temp_dir().join(format!("bevy_exto_assets_{}.lock", hash.to_hex()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn sync_bucket(
