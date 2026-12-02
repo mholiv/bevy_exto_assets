@@ -2,6 +2,13 @@
 name = "bevy_exto_assets"
 version = "0.1.0"
 edition = "2024"
+description = "Pure-Rust Bevy plugin that packs assets into deterministic compressed and encrypted external bucket files at build time"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mholiv/bevy_exto_assets"
+documentation = "https://docs.rs/bevy_exto_assets"
+readme = "README.md"
+keywords = ["bevy", "assets", "gamedev", "zstd", "encryption"]
+categories = ["game-development", "compression"]
 
 [features]
 default = ["compression", "encryption"]
@@ -38,6 +45,7 @@ tokio = { version = "1", optional = true, default-features = false, features = [
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
+bevy = "0.20"
 bevy_reflect = { version = "0.20", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 graviola = "0.4"

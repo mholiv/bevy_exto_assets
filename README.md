@@ -80,7 +80,7 @@ Cache settings in `Cargo.toml` are ignored when the `cache` feature is off. Cach
 
 Register `ExtoAssetPlugin::default()` before `AssetPlugin` (or `DefaultPlugins`). It automatically uses the settings configured in `Cargo.toml`:
 
-```rust,ignore
+```rust,no_run
 use bevy::prelude::*;
 use bevy_exto_assets::ExtoAssetPlugin;
 
@@ -93,7 +93,7 @@ fn main() {
 
 When using encryption with `embed_key = false` you must provide an encryption key:
 
-```rust,ignore
+```rust,no_run
 use bevy::prelude::*;
 use bevy_exto_assets::{EncryptionKey, ExtoAssetPlugin};
 
