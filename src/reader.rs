@@ -32,7 +32,7 @@ use crate::{
     },
 };
 
-const MIN_TOC_ENTRY_BYTES: u64 = 4 + 1 + 8 + 8 + 8;
+const MIN_TOC_ENTRY_BYTES: u64 = 4 + 1 + 8 + 8 + 8 + 32;
 const AEAD_CHUNK_BUF_CAP: usize = AEAD_CHUNK_SIZE + 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +41,7 @@ struct EntryMeta {
     offset: u64,
     stored_len: u64,
     raw_len: u64,
+    content_hash: [u8; 32],
 }
 
 #[cfg(any(unix, windows))]
@@ -51,7 +52,6 @@ type BucketFile = Arc<std::sync::Mutex<File>>;
 #[derive(Debug)]
 struct BucketData {
     file: BucketFile,
-    digest: [u8; 32],
     entries: HashMap<String, EntryMeta>,
 }
 
@@ -163,7 +163,7 @@ impl ExtoAssetReader {
         if let Some(cipher) = index.cipher.as_ref() {
             let entry_cipher = cipher.entry_cipher(
                 bucket_idx,
-                &bucket.digest,
+                &meta.content_hash,
                 normalized_path,
                 meta.flags,
                 meta.raw_len,
@@ -897,7 +897,6 @@ fn read_bucket_toc(
 
     Ok(BucketData {
         file: into_bucket_file(file),
-        digest: header.digest,
         entries,
     })
 }
@@ -1036,7 +1035,7 @@ fn read_toc_entry(
     let entry_path =
         read_toc_entry_path(reader, bucket_path, toc_len, expected_bucket, total_buckets)?;
 
-    let mut meta_buf = [0_u8; 25];
+    let mut meta_buf = [0_u8; 57];
     reader.read_exact(&mut meta_buf)?;
     let flags = meta_buf[0];
     if flags & !ENTRY_KNOWN_FLAGS != 0 {
@@ -1051,12 +1050,15 @@ fn read_toc_entry(
     let offset = read_le_u64(&meta_buf[1..9]);
     let stored_len = read_le_u64(&meta_buf[9..17]);
     let raw_len = read_le_u64(&meta_buf[17..25]);
+    let mut content_hash = [0_u8; 32];
+    content_hash.copy_from_slice(&meta_buf[25..57]);
 
     let meta = EntryMeta {
         flags,
         offset,
         stored_len,
         raw_len,
+        content_hash,
     };
     validate_entry_meta(bucket_path, &entry_path, meta, payload_end, encrypted)?;
 
@@ -1257,13 +1259,14 @@ mod tests {
         stored_len: u64,
         raw_len: u64,
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(4 + path.len() + 25);
+        let mut buf = Vec::with_capacity(4 + path.len() + 57);
         buf.extend_from_slice(&u32::try_from(path.len()).unwrap().to_le_bytes());
         buf.extend_from_slice(path);
         buf.push(flags);
         buf.extend_from_slice(&offset.to_le_bytes());
         buf.extend_from_slice(&stored_len.to_le_bytes());
         buf.extend_from_slice(&raw_len.to_le_bytes());
+        buf.extend_from_slice(&[0_u8; 32]);
         buf
     }
 

@@ -1,4 +1,7 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(
+    any(not(doctest), feature = "encryption"),
+    doc = include_str!("../README.md")
+)]
 
 #[cfg(all(test, feature = "cache"))]
 mod cache;

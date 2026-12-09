@@ -456,7 +456,7 @@ impl ExtoConfig {
     /// Returns the path of bucket `index` inside `dir`.
     #[must_use]
     pub fn bucket_path_in(&self, dir: &Path, index: usize) -> PathBuf {
-        dir.join(bucket_filename(index, &self.extension))
+        dir.join(bucket_filename(index, self.buckets, &self.extension))
     }
 }
 
@@ -487,10 +487,20 @@ pub fn normalize_extension(raw: &str) -> io::Result<String> {
     }
 }
 
-/// Formats the file name for bucket `index` with `extension`.
+/// Formats the zero-padded file name for bucket `index` within `buckets` using `extension`.
 #[must_use]
-pub fn bucket_filename(index: usize, extension: &str) -> String {
-    format!("{index}.{extension}")
+pub fn bucket_filename(index: usize, buckets: NonZeroUsize, extension: &str) -> String {
+    let width = decimal_digits(buckets.get());
+    format!("{index:0width$}.{extension}")
+}
+
+const fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 /// Normalizes a relative asset path into a `/`-separated UTF-8 string.
@@ -855,5 +865,38 @@ mod tests {
             encrypted_entry_layout(AEAD_CHUNK_STORED_SIZE + AEAD_TAG_SIZE),
             None
         );
+    }
+
+    #[test]
+    fn bucket_filename_zero_pads_to_bucket_count_width() {
+        let cases = [
+            (1, 0, "0.gamedat"),
+            (9, 0, "0.gamedat"),
+            (9, 8, "8.gamedat"),
+            (10, 0, "00.gamedat"),
+            (10, 1, "01.gamedat"),
+            (10, 9, "09.gamedat"),
+            (16, 0, "00.gamedat"),
+            (16, 15, "15.gamedat"),
+            (99, 1, "01.gamedat"),
+            (100, 0, "000.gamedat"),
+            (100, 1, "001.gamedat"),
+            (100, 99, "099.gamedat"),
+            (1000, 0, "0000.gamedat"),
+            (1000, 1, "0001.gamedat"),
+            (1000, 999, "0999.gamedat"),
+            (10_000, 0, "00000.gamedat"),
+            (10_000, 1, "00001.gamedat"),
+            (10_000, 9999, "09999.gamedat"),
+        ];
+        for (buckets, index, expected) in cases {
+            let count = NonZeroUsize::new(buckets).unwrap();
+            assert_eq!(bucket_filename(index, count, "gamedat"), expected);
+            let cfg = ExtoConfig::new(buckets, "gamedat", "exto").unwrap();
+            assert_eq!(
+                cfg.bucket_path_in(Path::new("out"), index),
+                Path::new("out").join(expected)
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "bevy_exto_assets"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Pure-Rust Bevy plugin that packs assets into deterministic compressed and encrypted external bucket files at build time"
 license = "MIT OR Apache-2.0"
@@ -27,33 +27,33 @@ cache = [
 aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, features = ["aes", "alloc"] }
 bevy_app = { version = "0.20", default-features = false }
 bevy_asset = { version = "0.20", default-features = false }
-blake3 = { version = "1.8", features = ["pure"] }
-futures-lite = { version = "2.6", default-features = false, features = ["std"] }
-log = "0.4"
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+futures-lite = { version = "2.0.1", default-features = false, features = ["futures-io"] }
+log = { version = "0.4", default-features = false }
 structured-zstd = { version = "0.4.4", optional = true, default-features = false, features = ["std", "kernel-avx2", "kernel-sve", "kernel-simd128"] }
 
 [build-dependencies]
 aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, features = ["aes", "alloc"] }
-blake3 = { version = "1.8", features = ["pure"] }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 futures-util = { version = "0.3", optional = true, default-features = false }
 graviola = { version = "0.4", optional = true }
 object_store = { version = "0.14.2", optional = true, default-features = false, features = ["fs", "aws-base", "reqwest"] }
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 rustls-graviola = { version = "0.4", optional = true }
 structured-zstd = { version = "0.4.4", optional = true, default-features = false, features = ["std", "kernel-avx2", "kernel-sve", "kernel-simd128"] }
-tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "time", "io-util"] }
-toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "time"] }
+toml_edit = { version = "0.25.1", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
-bevy = "0.20"
-bevy_reflect = { version = "0.20", default-features = false }
+bevy = { version = "0.20", default-features = false }
+futures-lite = { version = "2.0.1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false }
 graviola = "0.4"
 object_store = { version = "0.14.2", default-features = false, features = ["fs", "aws-base", "reqwest"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls-graviola = "0.4"
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util"] }
-toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
+toml_edit = { version = "0.25.1", default-features = false, features = ["parse"] }
 
 [lints.rust]
 missing_docs = "warn"
