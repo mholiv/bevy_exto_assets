@@ -9,6 +9,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use bevy::reflect::TypePath;
 use bevy_app::{App, TaskPoolPlugin};
 use bevy_asset::{
     Asset, AssetApp, AssetLoader, AssetPlugin, AssetServer, Assets, AsyncSeekExt, Handle,
@@ -19,7 +20,6 @@ use bevy_exto_assets::{
     Compression, DEFAULT_BUCKETS, DEFAULT_EXTENSION, Encryption, EncryptionKey, ExtoAssetPlugin,
     ExtoAssetReader, ExtoConfig, bucket_for_path, pack,
 };
-use bevy_reflect::TypePath;
 use futures_lite::{AsyncRead, StreamExt, future::block_on};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -117,9 +117,8 @@ fn assert_deterministic_pack(label: &str, cfg_a: &ExtoConfig, cfg_b: &ExtoConfig
     pack(&assets_b, cfg_b).unwrap();
 
     for idx in 0..cfg_a.buckets().get() {
-        let ext = cfg_a.extension();
-        let bytes_a = fs::read(cfg_a.output_dir().join(format!("{idx}.{ext}"))).unwrap();
-        let bytes_b = fs::read(cfg_b.output_dir().join(format!("{idx}.{ext}"))).unwrap();
+        let bytes_a = fs::read(cfg_a.bucket_path_in(cfg_a.output_dir(), idx)).unwrap();
+        let bytes_b = fs::read(cfg_b.bucket_path_in(cfg_b.output_dir(), idx)).unwrap();
         assert_eq!(bytes_a, bytes_b, "bucket {idx} differed");
     }
 }
@@ -320,6 +319,30 @@ fn custom_config_and_stale_bucket_cleanup() {
     assert!(out.join("1.custom").is_file());
     assert!(!out.join("0.pak").exists());
     assert!(!out.join("1.pak").exists());
+    assert!(user_file.is_file());
+
+    // Growing to a two-digit bucket count writes zero-padded filenames (`00`..`09`) and cleans up
+    // the previous unpadded buckets without touching unrelated numeric files.
+    let cfg10 = ExtoConfig::new(10, "custom", &out).unwrap();
+    let grow10 = pack(&assets, &cfg10).unwrap();
+    assert_eq!(grow10.removed_stale, 2);
+    for idx in 0..10 {
+        assert!(out.join(format!("{idx:02}.custom")).is_file());
+    }
+    assert!(!out.join("0.custom").exists());
+    assert!(!out.join("1.custom").exists());
+    assert!(user_file.is_file());
+    let reader10 = ExtoAssetReader::open(cfg10).unwrap();
+    assert_eq!(read_all_bytes(&reader10, "hello.txt"), b"hi");
+
+    // Shrinking back to single-digit buckets removes all zero-padded buckets.
+    let shrink2 = pack(&assets, &cfg_ext).unwrap();
+    assert_eq!(shrink2.removed_stale, 10);
+    assert!(out.join("0.custom").is_file());
+    assert!(out.join("1.custom").is_file());
+    for idx in 0..10 {
+        assert!(!out.join(format!("{idx:02}.custom")).exists());
+    }
     assert!(user_file.is_file());
 }
 
@@ -591,6 +614,136 @@ fn encryption_hides_paths_and_payloads_and_rejects_tampering_or_wrong_key() {
         assert!(handle.read_to_end(&mut out).await.is_err());
         assert_eq!(out, b"");
     });
+}
+
+#[cfg(feature = "encryption")]
+fn verify_encrypted_delta_stability(
+    label: &str,
+    compression: Compression,
+    unchanged_body: &[u8],
+    prepended: &[(&str, &[u8])],
+    expect_compressed: bool,
+) {
+    let tmp = TempDir::new(label);
+    let assets = tmp.path().join("assets");
+    let out = tmp.path().join("out");
+
+    write_asset(&assets, "a_unchanged.bin", unchanged_body);
+    write_asset(&assets, "z_changing.txt", b"version-1");
+
+    let cfg = ExtoConfig::new(1, "gamedat", &out)
+        .unwrap()
+        .with_compression(compression)
+        .unwrap()
+        .with_encryption(Encryption::AesGcmSiv(key_a()))
+        .unwrap();
+
+    pack(&assets, &cfg).unwrap();
+    let bucket_path = out.join("0.gamedat");
+    let before = fs::read(&bucket_path).unwrap();
+    let before_toc =
+        usize::try_from(u64::from_le_bytes(before[48..56].try_into().unwrap())).unwrap();
+
+    // `a_unchanged.bin` starts right after the 72-byte header; `z_changing.txt` (9 bytes) never
+    // shrinks under Zstd and sits right before the TOC.
+    let changing_v1_len = b"version-1".len() + 16;
+    let unchanged_ct = before[72..before_toc - changing_v1_len].to_vec();
+    let changing_v1_ct = before[before_toc - changing_v1_len..before_toc].to_vec();
+    if expect_compressed {
+        assert!(
+            unchanged_ct.len() < unchanged_body.len(),
+            "unchanged entry must compress under {compression:?}"
+        );
+        assert!(
+            unchanged_ct.len() > 64 * 1024 + 16,
+            "compressed unchanged entry must still span multiple 64 KiB AEAD chunks"
+        );
+    } else {
+        assert_eq!(
+            unchanged_ct.len(),
+            unchanged_body.len() + unchanged_body.len().div_ceil(64 * 1024) * 16
+        );
+    }
+
+    // Mutate sibling (same length) and prepend new file(s) to shift offsets and exercise
+    // preceding frames/aborts on the shared `BucketCompressor`.
+    write_asset(&assets, "z_changing.txt", b"version-2");
+    for (name, body) in prepended {
+        write_asset(&assets, name, body);
+    }
+    let report = pack(&assets, &cfg).unwrap();
+    assert_eq!(report.rebuilt_buckets, vec![0]);
+
+    let after = fs::read(&bucket_path).unwrap();
+    assert_ne!(before[12..44], after[12..44], "bucket digest must change");
+    assert!(
+        after
+            .windows(unchanged_ct.len())
+            .any(|window| window == unchanged_ct.as_slice()),
+        "unchanged entry ciphertext must remain byte-identical after sibling edits"
+    );
+
+    let reader = ExtoAssetReader::open(cfg.clone()).unwrap();
+    assert_eq!(read_all_bytes(&reader, "a_unchanged.bin"), unchanged_body);
+    assert_eq!(read_all_bytes(&reader, "z_changing.txt"), b"version-2");
+    for (name, body) in prepended {
+        assert_eq!(read_all_bytes(&reader, name), *body);
+    }
+
+    // Cross-version rollback/mix-and-match must still fail AEAD authentication:
+    // splice `z_changing.txt`'s v1 ciphertext over its v2 ciphertext (right before TOC).
+    let mut mixed = after;
+    let toc_offset =
+        usize::try_from(u64::from_le_bytes(mixed[48..56].try_into().unwrap())).unwrap();
+    mixed[toc_offset - changing_v1_len..toc_offset].copy_from_slice(&changing_v1_ct);
+    fs::write(&bucket_path, &mixed).unwrap();
+
+    let mixed_reader = ExtoAssetReader::open(cfg).unwrap();
+    block_on(async {
+        let mut handle = mixed_reader
+            .read(Path::new("z_changing.txt"))
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        assert!(handle.read_to_end(&mut buf).await.is_err());
+    });
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_unchanged_entry_ciphertext_is_stable_across_bucket_rebuilds() {
+    // Uncompressed multi-chunk unchanged asset (> 2x 64 KiB AEAD chunks).
+    let unchanged_plain: Vec<u8> = (0..(140 * 1024))
+        .map(|i| u8::try_from((i * 31 + 7) % 251).unwrap())
+        .collect();
+    verify_encrypted_delta_stability(
+        "enc_delta_stable",
+        Compression::None,
+        &unchanged_plain,
+        &[("0_prepended.txt", b"shifts offsets")],
+        false,
+    );
+
+    // Default Zstd(3) + encryption mode: prepend both a compressible file (completed frame) and
+    // a >128 KiB incompressible file (triggers `abandon_frame()` mid-stream) before the unchanged
+    // compressible multi-chunk entry on the shared `BucketCompressor`.
+    #[cfg(feature = "compression")]
+    {
+        let mut unchanged_zstd = pseudo_random_bytes(80 * 1024, 41);
+        unchanged_zstd.extend_from_slice(&b"EXTO_ZSTD_DELTA_".repeat(5 * 1024));
+        let prepended_compressible = b"prepended compressible frame content\n".repeat(4096);
+        let prepended_incompressible = pseudo_random_bytes(128 * 1024 + 1, 42);
+        verify_encrypted_delta_stability(
+            "enc_zstd_delta_stable",
+            Compression::Zstd(3),
+            &unchanged_zstd,
+            &[
+                ("0_compressible.txt", &prepended_compressible),
+                ("1_incompressible.bin", &prepended_incompressible),
+            ],
+            true,
+        );
+    }
 }
 
 #[test]

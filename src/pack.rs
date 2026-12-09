@@ -48,6 +48,7 @@ struct WrittenEntry<'a> {
     offset: u64,
     stored_len: u64,
     raw_len: u64,
+    content_hash: [u8; 32],
 }
 
 /// Recursively collects all asset files and visited directories under `assets_dir`.
@@ -215,7 +216,7 @@ pub trait PackCache {
 
 struct EntryDigestInfo {
     size: u64,
-    asset_hash: Option<[u8; 32]>,
+    content_hash: [u8; 32],
 }
 
 struct TempFileGuard(Option<PathBuf>);
@@ -364,10 +365,8 @@ fn sync_bucket(
         )
     })?;
 
-    let track_asset_hashes =
-        cache.is_some() && matches!(config.compression(), Compression::Zstd(_));
     // shortcut: hashes source bytes per bucket on asset change; add an OUT_DIR stat cache if asset sets grow to multi-GB
-    let (digest, entry_infos) = compute_bucket_digest(index, entries, config, track_asset_hashes)?;
+    let (digest, entry_infos) = compute_bucket_digest(index, entries, config)?;
     let target_path = config.bucket_path_in(output_dir, index);
 
     if is_bucket_up_to_date(&target_path, digest, entry_count, config.is_encrypted()) {
@@ -458,7 +457,6 @@ fn compute_bucket_digest(
     index: usize,
     entries: &[&SourceAsset],
     config: &ExtoConfig,
-    track_asset_hashes: bool,
 ) -> io::Result<([u8; 32], Vec<EntryDigestInfo>)> {
     let mut hasher = blake3::Hasher::new_derive_key("bevy_exto_assets v1 bucket digest");
     hasher.update(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
@@ -500,12 +498,7 @@ fn compute_bucket_digest(
             )
         })?;
 
-        hasher.update(&path_len.to_le_bytes());
-        hasher.update(path_bytes);
-        hasher.update(&expected_len.to_le_bytes());
-
-        let mut asset_hasher =
-            (track_asset_hashes && expected_len >= ASSET_CACHE_MIN_BYTES).then(blake3::Hasher::new);
+        let mut asset_hasher = blake3::Hasher::new();
 
         let mut total_read = 0_u64;
         loop {
@@ -514,10 +507,7 @@ fn compute_bucket_digest(
                 break;
             }
             if let Some(chunk) = buf.get(..n) {
-                hasher.update(chunk);
-                if let Some(entry_hasher) = asset_hasher.as_mut() {
-                    entry_hasher.update(chunk);
-                }
+                asset_hasher.update(chunk);
             }
             total_read = total_read
                 .checked_add(u64::try_from(n).unwrap_or(u64::MAX))
@@ -530,9 +520,14 @@ fn compute_bucket_digest(
                 format!("asset changed while hashing: {}", entry.full_path.display()),
             ));
         }
+        let content_hash = *asset_hasher.finalize().as_bytes();
+        hasher.update(&path_len.to_le_bytes());
+        hasher.update(path_bytes);
+        hasher.update(&expected_len.to_le_bytes());
+        hasher.update(&content_hash);
         entry_infos.push(EntryDigestInfo {
             size: expected_len,
-            asset_hash: asset_hasher.map(|h| *h.finalize().as_bytes()),
+            content_hash,
         });
     }
 
@@ -670,7 +665,6 @@ fn write_bucket_file(
             entry,
             info,
             current_offset,
-            &digest,
             config.compression(),
             compressor,
             cipher,
@@ -684,6 +678,7 @@ fn write_bucket_file(
             offset: current_offset,
             stored_len,
             raw_len: info.size,
+            content_hash: info.content_hash,
         });
 
         current_offset = current_offset
@@ -821,7 +816,6 @@ fn write_entry_payload(
     entry: &SourceAsset,
     info: &EntryDigestInfo,
     start_offset: u64,
-    digest: &[u8; 32],
     compression: Compression,
     compressor: &mut BucketCompressor,
     cipher: Option<&BucketCipher>,
@@ -832,21 +826,31 @@ fn write_entry_payload(
     let mut source = File::open(&entry.full_path)?;
     let make_cipher = |flags| {
         cipher
-            .map(|c| c.entry_cipher(index, digest, &entry.norm_path, flags, expected_len))
+            .map(|c| {
+                c.entry_cipher(
+                    index,
+                    &info.content_hash,
+                    &entry.norm_path,
+                    flags,
+                    expected_len,
+                )
+            })
             .transpose()
     };
 
     if let Compression::Zstd(level) = compression
         && expected_len > 0
     {
-        if let (Some(cache), Some(asset_hash)) = (cache, info.asset_hash) {
+        if let Some(cache) = cache
+            && expected_len >= ASSET_CACHE_MIN_BYTES
+        {
             if let Some(written) = write_cached_compressed_entry(
                 target_path,
                 entry,
                 expected_len,
                 start_offset,
                 level,
-                &asset_hash,
+                &info.content_hash,
                 cache,
                 &mut source,
                 compressor,
@@ -981,6 +985,7 @@ fn encode_toc(entries: &[WrittenEntry<'_>]) -> io::Result<Vec<u8>> {
         out.extend_from_slice(&entry.offset.to_le_bytes());
         out.extend_from_slice(&entry.stored_len.to_le_bytes());
         out.extend_from_slice(&entry.raw_len.to_le_bytes());
+        out.extend_from_slice(&entry.content_hash);
     }
     Ok(out)
 }
@@ -994,7 +999,7 @@ fn asset_changed_err(path: &Path) -> io::Error {
 
 fn cleanup_stale_buckets(output_dir: &Path, config: &ExtoConfig) -> io::Result<usize> {
     let expected: HashSet<String> = (0..config.buckets().get())
-        .map(|index| bucket_filename(index, config.extension()))
+        .map(|index| bucket_filename(index, config.buckets(), config.extension()))
         .collect();
 
     let mut removed = 0_usize;

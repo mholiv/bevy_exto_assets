@@ -12,6 +12,7 @@ A Pure-Rust Bevy plugin that packs your `assets/` folder into deterministic exte
 - **Incremental bucket rebuilds**: adding, editing, or deleting an asset only rebuilds the single affected bucket.
 - **Streaming low-memory I/O**: packs and reads assets incrementally with bounded buffers (64 KiB encrypted chunks and streaming zstd), avoiding full-file intermediate copies.
 - **Pure-Rust end to end**: no C compiler or FFI dependencies or non rust code in any features.
+- **Delta-patch friendly**: unchanged packed assets stay byte-identical across bucket rebuilds (even when compressed and encrypted) for SteamPipe and other delta-patching game distributors.
 
 ## Bevy Compatibility
 
@@ -44,7 +45,7 @@ Generate a 256-bit Base64 key with `openssl rand -base64 32`.
 
 > **Note on encryption**: By default (`embed_key = true`), the key is compiled into the game binary so `ExtoAssetPlugin::default()` can decrypt buckets automatically at runtime. This protects asset archives against casual inspection and tampering, not a reverse engineer with access to the executable. Set `embed_key = false` to omit the key from the binary and supply it at runtime via `ExtoAssetPlugin::with_encryption_key`. This may or may not be more secure depending on how you do it. ¯\\_ (ツ)_/¯
 
-At build time, `bevy_exto_assets` writes `0.<ext>` .. `(buckets - 1).<ext>` into the output directory next to your compiled binary. When shipping your game, distribute that bucket directory alongside your executable (or, on Linux, under `$XDG_DATA_DIRS/<app_name>/<output_dir>` using `with_app_name`).
+At build time, `bevy_exto_assets` writes numbered bucket files (e.g., `0.gamedat`–`7.gamedat`, zero-padded for 10+ buckets) into `output_dir` next to your binary. Ship that folder alongside your executable (or under `$XDG_DATA_DIRS/<app_name>/<output_dir>` on Linux via `with_app_name`).
 
 ## Build Cache (Optional)
 

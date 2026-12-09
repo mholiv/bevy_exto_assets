@@ -589,7 +589,7 @@ impl BucketCipher {
         }
     }
 
-    /// Creates a per-entry chunk cipher bound to `bucket_index`, `digest`, `norm_path`,
+    /// Creates a per-entry chunk cipher bound to `bucket_index`, `content_hash`, `norm_path`,
     /// `entry_flags`, and `raw_len`.
     ///
     /// # Errors
@@ -606,20 +606,21 @@ impl BucketCipher {
     pub fn entry_cipher(
         &self,
         bucket_index: usize,
-        digest: &[u8; 32],
+        content_hash: &[u8; 32],
         norm_path: &str,
         entry_flags: u8,
         raw_len: u64,
     ) -> io::Result<EntryCipher> {
         #[cfg(not(feature = "encryption"))]
         {
-            let _ = (bucket_index, digest, norm_path, entry_flags, raw_len);
+            let _ = (bucket_index, content_hash, norm_path, entry_flags, raw_len);
             Err(encryption_disabled_err())
         }
         #[cfg(feature = "encryption")]
         {
-            let nonce_seed = derive_entry_nonce_seed(bucket_index, digest, norm_path);
-            let aad = build_entry_chunk_aad(bucket_index, digest, norm_path, entry_flags, raw_len)?;
+            let nonce_seed = derive_entry_nonce_seed(bucket_index, content_hash, norm_path);
+            let aad =
+                build_entry_chunk_aad(bucket_index, content_hash, norm_path, entry_flags, raw_len)?;
             Ok(EntryCipher {
                 cipher: self.cipher.clone(),
                 nonce_seed,
@@ -851,10 +852,14 @@ fn derive_toc_nonce(bucket_index: usize, digest: &[u8; 32]) -> [u8; 12] {
 }
 
 #[cfg(feature = "encryption")]
-fn derive_entry_nonce_seed(bucket_index: usize, digest: &[u8; 32], norm_path: &str) -> [u8; 32] {
+fn derive_entry_nonce_seed(
+    bucket_index: usize,
+    content_hash: &[u8; 32],
+    norm_path: &str,
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(ENTRY_NONCE_CONTEXT);
     hasher.update(&bucket_index_le(bucket_index));
-    hasher.update(digest);
+    hasher.update(content_hash);
     hasher.update(norm_path.as_bytes());
     *hasher.finalize().as_bytes()
 }
@@ -886,7 +891,7 @@ fn build_toc_aad(bucket_index: usize, header_bytes: &[u8; HEADER_SIZE]) -> [u8; 
 #[cfg(feature = "encryption")]
 fn build_entry_chunk_aad(
     bucket_index: usize,
-    digest: &[u8; 32],
+    content_hash: &[u8; 32],
     norm_path: &str,
     entry_flags: u8,
     raw_len: u64,
@@ -902,7 +907,7 @@ fn build_entry_chunk_aad(
     let mut aad =
         Vec::with_capacity(8 + 32 + 1 + 8 + 4 + path_bytes.len() + ENTRY_CHUNK_AAD_SUFFIX_LEN);
     aad.extend_from_slice(&bucket_index_le(bucket_index));
-    aad.extend_from_slice(digest);
+    aad.extend_from_slice(content_hash);
     aad.push(entry_flags);
     aad.extend_from_slice(&raw_len.to_le_bytes());
     aad.extend_from_slice(&path_len.to_le_bytes());
@@ -967,6 +972,7 @@ mod tests {
 
         let (reused, reused_compressed) = compressor.compress_vec_if_smaller(compressible.clone());
         assert!(reused_compressed);
+        assert_eq!(reused, stored);
         assert_eq!(
             decompress_zstd(&reused, u64::try_from(compressible.len()).unwrap()).unwrap(),
             compressible
@@ -978,15 +984,23 @@ mod tests {
     fn zstd_stream_compressor_aborts_on_length_mismatch_and_incompressible() {
         let mut compressor = BucketCompressor::new(Compression::Zstd(3)).unwrap();
         let data = b"compressible stream payload ".repeat(128);
+        let data_len = u64::try_from(data.len()).unwrap();
+
+        let mut baseline = Vec::new();
+        let mut baseline_src = data.as_slice();
+        let baseline_outcome = compressor
+            .compress_stream_if_smaller(&mut baseline_src, data_len, &mut baseline)
+            .unwrap();
+        assert!(matches!(
+            baseline_outcome,
+            StreamCompressOutcome::Compressed { .. }
+        ));
+
         let mut out = Vec::new();
         let mut short_src = &data[..data.len() - 1];
         assert_eq!(
             compressor
-                .compress_stream_if_smaller(
-                    &mut short_src,
-                    u64::try_from(data.len()).unwrap(),
-                    &mut out
-                )
+                .compress_stream_if_smaller(&mut short_src, data_len, &mut out)
                 .unwrap(),
             StreamCompressOutcome::SourceLengthMismatch
         );
@@ -1003,17 +1017,38 @@ mod tests {
             StreamCompressOutcome::SourceLengthMismatch
         );
 
-        // Context remains healthy after aborts.
+        // Incompressible >128 KiB payload overflows `BoundedSink` mid-stream, hitting
+        // `abandon_frame()` before EOF.
+        let mut incompressible = vec![0_u8; 128 * 1024 + 1];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut incompressible);
+        out.clear();
+        let mut incompressible_src = incompressible.as_slice();
+        assert_eq!(
+            compressor
+                .compress_stream_if_smaller(
+                    &mut incompressible_src,
+                    u64::try_from(incompressible.len()).unwrap(),
+                    &mut out
+                )
+                .unwrap(),
+            StreamCompressOutcome::NotSmaller
+        );
+        assert!(
+            !incompressible_src.is_empty(),
+            "incompressible stream should abort via `abandon_frame()` before EOF"
+        );
+
+        // Context remains healthy and produces byte-identical frames after aborts.
         out.clear();
         let mut full_src = data.as_slice();
         let outcome = compressor
-            .compress_stream_if_smaller(&mut full_src, u64::try_from(data.len()).unwrap(), &mut out)
+            .compress_stream_if_smaller(&mut full_src, data_len, &mut out)
             .unwrap();
         assert!(matches!(outcome, StreamCompressOutcome::Compressed { .. }));
-        assert_eq!(
-            decompress_zstd(&out, u64::try_from(data.len()).unwrap()).unwrap(),
-            data
-        );
+        assert_eq!(out, baseline);
+        assert_eq!(decompress_zstd(&out, data_len).unwrap(), data);
     }
 
     #[cfg(feature = "encryption")]
@@ -1099,28 +1134,21 @@ mod tests {
                 .is_err()
         );
 
-        // Wrong path, flags, or raw_len fails authentication.
-        assert!(
-            cipher_a
-                .entry_cipher(2, &digest, "sprites/other.png", 0, raw_len)
-                .unwrap()
-                .decrypt_chunk_in_place(0, false, &mut chunk0.clone())
-                .is_err()
-        );
-        assert!(
-            cipher_a
-                .entry_cipher(2, &digest, "sprites/hero.png", 1, raw_len)
-                .unwrap()
-                .decrypt_chunk_in_place(0, false, &mut chunk0.clone())
-                .is_err()
-        );
-        assert!(
-            cipher_a
-                .entry_cipher(2, &digest, "sprites/hero.png", 0, raw_len + 1)
-                .unwrap()
-                .decrypt_chunk_in_place(0, false, &mut chunk0.clone())
-                .is_err()
-        );
+        // Wrong content_hash, path, flags, or raw_len fails authentication.
+        for (bad_hash, bad_path, bad_flags, bad_len) in [
+            ([0xBB; 32], "sprites/hero.png", 0, raw_len),
+            (digest, "sprites/other.png", 0, raw_len),
+            (digest, "sprites/hero.png", 1, raw_len),
+            (digest, "sprites/hero.png", 0, raw_len + 1),
+        ] {
+            assert!(
+                cipher_a
+                    .entry_cipher(2, &bad_hash, bad_path, bad_flags, bad_len)
+                    .unwrap()
+                    .decrypt_chunk_in_place(0, false, &mut chunk0.clone())
+                    .is_err()
+            );
+        }
 
         // Valid chunks round-trip to original payload.
         dec.decrypt_chunk_in_place(0, false, &mut chunk0).unwrap();
