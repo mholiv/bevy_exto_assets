@@ -61,6 +61,25 @@ struct WrittenEntry<'a> {
 /// symlink cycle, contains an invalid non-UTF-8 relative path, or contains two files that
 /// normalize to the same asset path.
 pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<PathBuf>)> {
+    collect_assets_filtered(assets_dir, |_| true)
+}
+
+/// Recursively collects asset files matching `is_included` and all visited directories under
+/// `assets_dir`.
+///
+/// Excluded files are skipped before collision checks, and dangling symlinks whose normalized
+/// relative path is not included are ignored. Returns `(files, dirs)`, both sorted
+/// deterministically.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if `assets_dir` is not a readable directory, contains a directory
+/// symlink cycle, contains an included dangling symlink, contains an invalid non-UTF-8 relative
+/// path, or contains two included files that normalize to the same asset path.
+pub fn collect_assets_filtered(
+    assets_dir: &Path,
+    is_included: impl Fn(&str) -> bool,
+) -> io::Result<(Vec<SourceAsset>, Vec<PathBuf>)> {
     if !assets_dir.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -78,6 +97,7 @@ pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<Pa
     visit_dir(
         assets_dir,
         assets_dir,
+        &is_included,
         &mut ancestors,
         &mut dirs,
         &mut files,
@@ -107,9 +127,25 @@ pub fn collect_assets(assets_dir: &Path) -> io::Result<(Vec<SourceAsset>, Vec<Pa
     Ok((files, dirs))
 }
 
-fn visit_dir(
+fn normalized_relative_path(root: &Path, path: &Path) -> io::Result<String> {
+    let rel = path.strip_prefix(root).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to strip asset root prefix: {err}"),
+        )
+    })?;
+    normalize_asset_path(rel).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid or non-UTF-8 asset path: {}", rel.display()),
+        )
+    })
+}
+
+fn visit_dir<F: Fn(&str) -> bool>(
     root: &Path,
     dir: &Path,
+    is_included: &F,
     ancestors: &mut HashSet<PathBuf>,
     dirs: &mut Vec<PathBuf>,
     files: &mut Vec<SourceAsset>,
@@ -120,7 +156,19 @@ fn visit_dir(
         let path = entry.path();
         let file_type = entry.file_type()?;
         let is_dir = if file_type.is_symlink() {
-            fs::metadata(&path)?.is_dir()
+            match fs::metadata(&path) {
+                Ok(meta) => meta.is_dir(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Skip dangling symlinks (e.g., editor lockfiles) excluded by the filter.
+                    if normalized_relative_path(root, &path)
+                        .is_ok_and(|norm_path| !is_included(&norm_path))
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             file_type.is_dir()
         };
@@ -135,26 +183,17 @@ fn visit_dir(
                     ),
                 ));
             }
-            let result = visit_dir(root, &path, ancestors, dirs, files);
+            let result = visit_dir(root, &path, is_included, ancestors, dirs, files);
             ancestors.remove(&canonical);
             result?;
         } else {
-            let rel = path.strip_prefix(root).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("failed to strip asset root prefix: {err}"),
-                )
-            })?;
-            let norm_path = normalize_asset_path(rel).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid or non-UTF-8 asset path: {}", rel.display()),
-                )
-            })?;
-            files.push(SourceAsset {
-                norm_path,
-                full_path: path,
-            });
+            let norm_path = normalized_relative_path(root, &path)?;
+            if is_included(&norm_path) {
+                files.push(SourceAsset {
+                    norm_path,
+                    full_path: path,
+                });
+            }
         }
     }
     Ok(())
@@ -1158,6 +1197,49 @@ mod tests {
             };
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("sub/a.png"));
+            Ok(())
+        }
+
+        #[test]
+        fn collect_assets_filtered_skips_excluded_dangling_symlinks_and_rejects_included()
+        -> io::Result<()> {
+            let base = TempDir::new("dangling_symlink_filter")?;
+            let assets = base.0.join("assets");
+            let wip = assets.join("wip");
+            fs::create_dir_all(&wip)?;
+            fs::write(assets.join("keep.png"), b"png")?;
+            symlink("user@host.1234", assets.join(".#scene.blend"))?;
+            symlink("missing_target", wip.join("stale.png"))?;
+
+            let (files, _dirs) = collect_assets_filtered(&assets, |path| {
+                !path.starts_with("wip/") && !path.starts_with(".#")
+            })?;
+            let paths: Vec<&str> = files.iter().map(|f| f.norm_path.as_str()).collect();
+            assert_eq!(paths, vec!["keep.png"]);
+
+            let Err(err) = collect_assets_filtered(&assets, |path| !path.starts_with(".#")) else {
+                return Err(io::Error::other(
+                    "expected NotFound for included dangling symlink",
+                ));
+            };
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            Ok(())
+        }
+
+        #[test]
+        fn collect_assets_filtered_ignores_excluded_path_collisions() -> io::Result<()> {
+            let base = TempDir::new("excluded_colliding_paths")?;
+            let assets = base.0.join("assets");
+            let wip = assets.join("wip");
+            fs::create_dir_all(&wip)?;
+            fs::write(assets.join("keep.png"), b"ok")?;
+            fs::write(wip.join("a.png"), b"slash")?;
+            fs::write(assets.join(r"wip\a.png"), b"backslash")?;
+
+            let (files, _dirs) =
+                collect_assets_filtered(&assets, |path| !path.starts_with("wip/"))?;
+            let paths: Vec<&str> = files.iter().map(|f| f.norm_path.as_str()).collect();
+            assert_eq!(paths, vec!["keep.png"]);
             Ok(())
         }
     }
