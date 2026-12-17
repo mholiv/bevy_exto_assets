@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use toml_edit::{Document, Item, Table, TableLike};
 
 use crate::format::{
@@ -113,8 +114,42 @@ pub enum EncryptionKeySource {
     File(PathBuf),
 }
 
+/// Build-time glob filter parsed from `include` and `exclude` in
+/// `[package.metadata.bevy_exto_assets]` (or `[workspace.metadata.bevy_exto_assets]`).
+///
+/// Patterns match against forward-slash normalized relative asset paths using path-aware globs
+/// (`*` and `?` do not cross `/`, `**` spans directories). When both match, `exclude` wins.
+#[derive(Debug, Clone)]
+pub struct AssetFilter {
+    include: Option<GlobSet>,
+    exclude: GlobSet,
+}
+
+impl AssetFilter {
+    fn from_patterns(include: Option<&[&str]>, exclude: &[&str]) -> io::Result<Self> {
+        let compiled_include = include
+            .map(|patterns| compile_glob_set("include", patterns))
+            .transpose()?;
+        let compiled_exclude = compile_glob_set("exclude", exclude)?;
+
+        Ok(Self {
+            include: compiled_include,
+            exclude: compiled_exclude,
+        })
+    }
+
+    /// Returns `true` if `norm_path` should be packed into a bucket.
+    #[must_use]
+    pub fn is_included(&self, norm_path: &str) -> bool {
+        self.include
+            .as_ref()
+            .is_none_or(|set| set.is_match(norm_path))
+            && !self.exclude.is_match(norm_path)
+    }
+}
+
 /// Parsed build configuration extracted from a consuming project's `Cargo.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ManifestConfig {
     /// Shared bucket configuration used at build time and baked into runtime.
     ///
@@ -127,6 +162,8 @@ pub struct ManifestConfig {
     pub embed_key: bool,
     /// Build-time cache overrides (ignored when the `cache` feature is disabled).
     pub cache: CacheManifestConfig,
+    /// Build-time glob filter restricting which assets are packed into buckets.
+    pub filter: AssetFilter,
 }
 
 struct RawManifestFields<'a> {
@@ -139,6 +176,8 @@ struct RawManifestFields<'a> {
     embed_key: Option<bool>,
     key_sources: Vec<EncryptionKeySource>,
     cache: CacheManifestConfig,
+    include: Option<Vec<&'a str>>,
+    exclude: Vec<&'a str>,
 }
 
 impl Default for RawManifestFields<'_> {
@@ -153,6 +192,8 @@ impl Default for RawManifestFields<'_> {
             embed_key: None,
             key_sources: Vec::new(),
             cache: CacheManifestConfig::default(),
+            include: None,
+            exclude: Vec::new(),
         }
     }
 }
@@ -199,6 +240,57 @@ pub fn find_project_root(profile_dir: &Path, asset_root: Option<&OsStr>) -> Opti
                 // paths like `.` would falsely match this crate's own `Cargo.toml`.
                 .filter(|dir| dir.is_absolute() && dir.join("Cargo.toml").is_file())
         })
+}
+
+/// Resolves `(project_root, manifest_path)` from the discovered project root and an optional
+/// `EXTO_MANIFEST` override.
+///
+/// Relative `EXTO_MANIFEST` paths resolve against `project_root`. Absolute `EXTO_MANIFEST` paths
+/// also work when no `project_root` was discovered, falling back to the manifest's parent
+/// directory.
+pub fn resolve_manifest_path(
+    profile_dir: &Path,
+    project_root: Option<&Path>,
+    manifest_env: Option<&OsStr>,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let missing_root = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "bevy_exto_assets could not locate project Cargo.toml from Cargo output directory {}; \
+                 when using an external CARGO_TARGET_DIR, set BEVY_ASSET_ROOT to the absolute project root \
+                 (or configure `[env] BEVY_ASSET_ROOT = {{ value = \"\", relative = true }}` in .cargo/config.toml)",
+                profile_dir.display()
+            ),
+        )
+    };
+
+    let Some(raw) = manifest_env.filter(|raw| !raw.is_empty()) else {
+        let root = project_root.ok_or_else(missing_root)?.to_path_buf();
+        let manifest = root.join("Cargo.toml");
+        return Ok((root, manifest));
+    };
+
+    let override_path = PathBuf::from(raw);
+    if override_path.is_absolute() {
+        let root = project_root
+            .map(Path::to_path_buf)
+            .or_else(|| override_path.parent().map(Path::to_path_buf))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "EXTO_MANIFEST path {} has no parent directory",
+                        override_path.display()
+                    ),
+                )
+            })?;
+        Ok((root, override_path))
+    } else {
+        let root = project_root.ok_or_else(missing_root)?.to_path_buf();
+        let manifest = root.join(override_path);
+        Ok((root, manifest))
+    }
 }
 
 /// Loads a 256-bit encryption key from an environment variable lookup or key file.
@@ -354,6 +446,38 @@ pub fn resolve_assets_dir(project_root: &Path, asset_root_env: Option<&OsStr>) -
     }
 }
 
+/// Parses `bevy_exto_assets` configuration from `toml_source` based on `manifest_path`.
+///
+/// Files named `Cargo.toml` are parsed via [`parse_manifest_config`]. Any other file path is
+/// parsed as a standalone TOML file whose top-level keys match the metadata table directly.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidData`] or [`io::ErrorKind::InvalidInput`] on invalid TOML or
+/// invalid configuration values.
+pub fn parse_manifest_config_for_path(
+    manifest_path: &Path,
+    toml_source: &str,
+) -> io::Result<ManifestConfig> {
+    let is_cargo_manifest = manifest_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
+    if is_cargo_manifest {
+        return parse_manifest_config(toml_source);
+    }
+
+    let doc = Document::parse(toml_source).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to parse {}: {err}", manifest_path.display()),
+        )
+    })?;
+
+    let fields = parse_section_fields(doc.as_table())?;
+    build_manifest_config(fields)
+}
+
 /// Parses `bevy_exto_assets` metadata from a `Cargo.toml` string.
 ///
 /// Looks up `[package.metadata.bevy_exto_assets]` or `[workspace.metadata.bevy_exto_assets]`,
@@ -388,11 +512,15 @@ pub fn parse_manifest_config(toml_source: &str) -> io::Result<ManifestConfig> {
     };
 
     let fields = section.map_or_else(|| Ok(RawManifestFields::default()), parse_section_fields)?;
+    build_manifest_config(fields)
+}
 
+fn build_manifest_config(fields: RawManifestFields<'_>) -> io::Result<ManifestConfig> {
     let compression = resolve_compression(fields.compression_mode, fields.compression_level)?;
     let encryption_key =
         resolve_encryption_key_source(fields.encryption_enabled, fields.key_sources)?;
     let embed_key = resolve_embed_key(fields.encryption_enabled, fields.embed_key)?;
+    let filter = AssetFilter::from_patterns(fields.include.as_deref(), &fields.exclude)?;
 
     let config = ExtoConfig::new(fields.buckets, fields.extension, fields.output_dir)?
         .with_compression(compression)?;
@@ -401,6 +529,7 @@ pub fn parse_manifest_config(toml_source: &str) -> io::Result<ManifestConfig> {
         encryption_key,
         embed_key,
         cache: fields.cache,
+        filter,
     })
 }
 
@@ -453,6 +582,8 @@ fn parse_section_fields(table: &dyn TableLike) -> io::Result<RawManifestFields<'
             "encryption_key_env" | "encryption_key_file" => {
                 fields.key_sources.push(parse_key_source_field(key, item)?);
             }
+            "include" => fields.include = Some(parse_glob_patterns("include", item)?),
+            "exclude" => fields.exclude = parse_glob_patterns("exclude", item)?,
             "cache" => {
                 let cache_table = item.as_table_like().ok_or_else(|| {
                     invalid_data("`cache` in metadata.bevy_exto_assets must be a TOML table")
@@ -468,6 +599,72 @@ fn parse_section_fields(table: &dyn TableLike) -> io::Result<RawManifestFields<'
     }
 
     Ok(fields)
+}
+
+fn parse_glob_patterns<'a>(field: &str, item: &'a Item) -> io::Result<Vec<&'a str>> {
+    let array = item.as_array().ok_or_else(|| {
+        invalid_data(format!(
+            "`{field}` in metadata.bevy_exto_assets must be an array of strings"
+        ))
+    })?;
+
+    array
+        .iter()
+        .map(|entry| {
+            let raw = entry.as_str().ok_or_else(|| {
+                invalid_data(format!(
+                    "`{field}` entries in metadata.bevy_exto_assets must be strings"
+                ))
+            })?;
+            validate_glob_pattern(field, raw)
+        })
+        .collect()
+}
+
+fn validate_glob_pattern<'a>(field: &str, pattern: &'a str) -> io::Result<&'a str> {
+    if pattern.is_empty() {
+        return Err(invalid_data(format!(
+            "`{field}` in metadata.bevy_exto_assets must not contain empty patterns"
+        )));
+    }
+    if pattern.contains(['\0', '\n', '\r']) {
+        return Err(invalid_data(format!(
+            "`{field}` pattern {pattern:?} in metadata.bevy_exto_assets must not contain control characters"
+        )));
+    }
+    if pattern.starts_with('/') {
+        return Err(invalid_data(format!(
+            "`{field}` pattern {pattern:?} in metadata.bevy_exto_assets must be relative to the assets directory (remove leading '/')"
+        )));
+    }
+    if pattern.ends_with('/') {
+        return Err(invalid_data(format!(
+            "`{field}` pattern {pattern:?} in metadata.bevy_exto_assets must not end with '/' (use \"{pattern}**\" to match files under a directory)"
+        )));
+    }
+    Ok(pattern)
+}
+
+fn compile_glob_set(field: &str, patterns: &[&str]) -> io::Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        // Enforce `/` separators and `\` escaping across all OSes so matching is deterministic.
+        let glob = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()
+            .map_err(|err| {
+                invalid_data(format!(
+                    "invalid glob pattern {pattern:?} in `{field}` of metadata.bevy_exto_assets: {err}"
+                ))
+            })?;
+        builder.add(glob);
+    }
+    builder.build().map_err(|err| {
+        invalid_data(format!(
+            "failed to compile `{field}` globs in metadata.bevy_exto_assets: {err}"
+        ))
+    })
 }
 
 fn parse_env_var_name(field: &str, item: &Item) -> io::Result<String> {
@@ -742,6 +939,7 @@ mod tests {
         assert!(parsed.encryption_key.is_none());
         assert!(parsed.embed_key);
         assert_eq!(parsed.cache, CacheManifestConfig::default());
+        assert!(parsed.filter.is_included("any/path/file.bin"));
     }
 
     #[test]
@@ -1354,5 +1552,373 @@ mod tests {
         ] {
             assert!(!should_skip_pack(falsy), "expected false for {falsy:?}");
         }
+    }
+
+    #[test]
+    fn reads_and_applies_include_exclude_filters() {
+        let whitelist = parse_manifest_config(
+            r#"
+            [package.metadata.bevy_exto_assets]
+            include = ["**/*.png", "levels/*.ron"]
+            "#,
+        )
+        .unwrap();
+        assert!(whitelist.filter.is_included("icon.png"));
+        assert!(whitelist.filter.is_included("textures/player.png"));
+        assert!(whitelist.filter.is_included("levels/intro.ron"));
+        // `*` must not cross `/` when literal_separator is enabled.
+        assert!(!whitelist.filter.is_included("levels/sub/boss.ron"));
+        assert!(!whitelist.filter.is_included("models/hero.blend"));
+
+        // Explicit `include = []` matches nothing instead of falling back to all files.
+        let empty_whitelist = parse_manifest_config(
+            r"
+            [package.metadata.bevy_exto_assets]
+            include = []
+            ",
+        )
+        .unwrap();
+        assert!(!empty_whitelist.filter.is_included("icon.png"));
+        assert!(!empty_whitelist.filter.is_included("textures/player.png"));
+
+        let blacklist = parse_manifest_config(
+            r#"
+            [package.metadata.bevy_exto_assets]
+            exclude = ["**/*.{blend,blend1}", "**/wip/**"]
+            "#,
+        )
+        .unwrap();
+        assert!(blacklist.filter.is_included("textures/player.png"));
+        assert!(!blacklist.filter.is_included("hero.blend"));
+        assert!(!blacklist.filter.is_included("models/hero.blend1"));
+        assert!(!blacklist.filter.is_included("wip/draft.png"));
+        assert!(!blacklist.filter.is_included("levels/wip/sub/draft.png"));
+
+        let empty_blacklist = parse_manifest_config(
+            r"
+            [package.metadata.bevy_exto_assets]
+            exclude = []
+            ",
+        )
+        .unwrap();
+        assert!(empty_blacklist.filter.is_included("models/hero.blend"));
+
+        // Combined include + exclude: `exclude` takes precedence; `\` escapes metacharacters on all OSes.
+        let combined = parse_manifest_config(
+            r#"
+            [workspace.metadata.bevy_exto_assets]
+            include = ["textures/**"]
+            exclude = ["**/wip/**", 'textures/debug\*.png']
+            "#,
+        )
+        .unwrap();
+        assert!(combined.filter.is_included("textures/ui/btn.png"));
+        assert!(combined.filter.is_included("textures/debug_ok.png"));
+        assert!(!combined.filter.is_included("textures/debug*.png"));
+        assert!(!combined.filter.is_included("textures/wip/tmp.png"));
+        assert!(!combined.filter.is_included("audio/bgm.ogg"));
+    }
+
+    #[test]
+    fn rejects_invalid_filter_configs() {
+        let cases = [
+            // Wrong container type
+            r#"
+            [package.metadata.bevy_exto_assets]
+            include = "**/*.png"
+            "#,
+            r"
+            [package.metadata.bevy_exto_assets]
+            exclude = 42
+            ",
+            // Non-string entries
+            r#"
+            [package.metadata.bevy_exto_assets]
+            include = ["**/*.png", 123]
+            "#,
+            r"
+            [package.metadata.bevy_exto_assets]
+            exclude = [true]
+            ",
+            // Empty patterns
+            r#"
+            [package.metadata.bevy_exto_assets]
+            include = [""]
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets]
+            exclude = [""]
+            "#,
+            // Control characters
+            "[package.metadata.bevy_exto_assets]\nexclude = [\"bad\\npat\"]",
+            "[package.metadata.bevy_exto_assets]\ninclude = [\"bad\\u0000pat\"]",
+            // Leading slash
+            r#"
+            [package.metadata.bevy_exto_assets]
+            include = ["/textures/**"]
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets]
+            exclude = ["/wip/**"]
+            "#,
+            // Trailing slash (would never match a normalized file path)
+            r#"
+            [package.metadata.bevy_exto_assets]
+            include = ["textures/"]
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets]
+            exclude = ["references/"]
+            "#,
+            // Invalid glob syntax
+            r#"
+            [package.metadata.bevy_exto_assets]
+            include = ["[unclosed"]
+            "#,
+            r#"
+            [package.metadata.bevy_exto_assets]
+            exclude = ["{a,b"]
+            "#,
+        ];
+
+        for toml in cases {
+            assert!(
+                parse_manifest_config(toml).is_err(),
+                "expected error for:\n{toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_pack_omits_excluded_assets_and_keeps_buckets_incremental() {
+        use bevy_asset::io::{AssetReader, AssetReaderError};
+        use futures_lite::{AsyncReadExt, future::block_on};
+
+        use crate::{
+            pack::{collect_assets_filtered, pack_collected},
+            reader::ExtoAssetReader,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "bevy_exto_assets_filter_pack_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let assets_dir = base.join("assets");
+        let out_dir = base.join("out");
+
+        let write_file = |rel: &str, data: &[u8]| {
+            let full = assets_dir.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, data).unwrap();
+        };
+
+        write_file("textures/player.png", b"png-data");
+        write_file("textures/wip/draft.png", b"wip-data");
+        write_file("models/hero.blend", b"blend-source");
+        write_file("audio/bgm.ogg", b"ogg-data");
+
+        let parsed = parse_manifest_config(
+            r#"
+            [package.metadata.bevy_exto_assets]
+            buckets = 4
+            compression = "none"
+            include = ["**/*.png", "audio/**"]
+            exclude = ["**/wip/**"]
+            "#,
+        )
+        .unwrap();
+        let cfg = ExtoConfig::new(4, DEFAULT_EXTENSION, &out_dir)
+            .unwrap()
+            .with_compression(Compression::None)
+            .unwrap();
+
+        let (files, _dirs) =
+            collect_assets_filtered(&assets_dir, |path| parsed.filter.is_included(path)).unwrap();
+        let report1 = pack_collected(&files, &out_dir, &cfg).unwrap();
+        assert_eq!(report1.total_assets, 2);
+
+        let reader = ExtoAssetReader::new(cfg.clone());
+        let read_bytes = |rel: &str| {
+            block_on(async {
+                let mut bytes = Vec::new();
+                reader
+                    .read(Path::new(rel))
+                    .await?
+                    .read_to_end(&mut bytes)
+                    .await
+                    .unwrap();
+                Ok::<Vec<u8>, AssetReaderError>(bytes)
+            })
+        };
+
+        assert_eq!(read_bytes("textures/player.png").unwrap(), b"png-data");
+        assert_eq!(read_bytes("audio/bgm.ogg").unwrap(), b"ogg-data");
+        assert!(matches!(
+            read_bytes("textures/wip/draft.png"),
+            Err(AssetReaderError::NotFound(_))
+        ));
+        assert!(matches!(
+            read_bytes("models/hero.blend"),
+            Err(AssetReaderError::NotFound(_))
+        ));
+
+        // Modifying excluded files does not rebuild any bucket.
+        write_file("textures/wip/draft.png", b"wip-data-v2");
+        write_file("models/hero.blend", b"blend-source-v2");
+        let (files2, _) =
+            collect_assets_filtered(&assets_dir, |path| parsed.filter.is_included(path)).unwrap();
+        let report2 = pack_collected(&files2, &out_dir, &cfg).unwrap();
+        assert_eq!(report2.rebuilt_buckets, Vec::<usize>::new());
+        assert_eq!(report2.total_assets, 2);
+
+        // Tightening filter to `include = []` empties all buckets.
+        let empty_filter = parse_manifest_config(
+            r"
+            [package.metadata.bevy_exto_assets]
+            include = []
+            ",
+        )
+        .unwrap();
+        let (files3, _) =
+            collect_assets_filtered(&assets_dir, |path| empty_filter.filter.is_included(path))
+                .unwrap();
+        let report3 = pack_collected(&files3, &out_dir, &cfg).unwrap();
+        assert_eq!(report3.total_assets, 0);
+        let reader_after = ExtoAssetReader::new(cfg);
+        assert!(matches!(
+            block_on(reader_after.read(Path::new("textures/player.png"))),
+            Err(AssetReaderError::NotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_manifest_path_handles_default_relative_and_absolute_overrides() {
+        let profile = Path::new("/repo/target/debug");
+        let repo = Path::new("/repo");
+
+        // Unset or empty EXTO_MANIFEST falls back to `<project_root>/Cargo.toml`.
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), None).unwrap(),
+            (PathBuf::from("/repo"), PathBuf::from("/repo/Cargo.toml"))
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), Some(OsStr::new(""))).unwrap(),
+            (PathBuf::from("/repo"), PathBuf::from("/repo/Cargo.toml"))
+        );
+
+        // Relative EXTO_MANIFEST resolves against project_root while preserving project_root.
+        assert_eq!(
+            resolve_manifest_path(
+                profile,
+                Some(repo),
+                Some(OsStr::new("crates/server/Cargo.toml"))
+            )
+            .unwrap(),
+            (
+                PathBuf::from("/repo"),
+                PathBuf::from("/repo/crates/server/Cargo.toml")
+            )
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), Some(OsStr::new("server.exto.toml")))
+                .unwrap(),
+            (
+                PathBuf::from("/repo"),
+                PathBuf::from("/repo/server.exto.toml")
+            )
+        );
+
+        // Absolute EXTO_MANIFEST preserves discovered project_root, or falls back to its parent.
+        let abs = Path::new("/other/server.exto.toml");
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), Some(abs.as_os_str())).unwrap(),
+            (PathBuf::from("/repo"), abs.to_path_buf())
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, None, Some(abs.as_os_str())).unwrap(),
+            (PathBuf::from("/other"), abs.to_path_buf())
+        );
+
+        // Missing project_root fails when EXTO_MANIFEST is unset or relative.
+        assert_eq!(
+            resolve_manifest_path(profile, None, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, None, Some(OsStr::new("server.exto.toml")))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn parse_manifest_config_for_path_supports_standalone_and_cargo_manifests() {
+        let standalone = parse_manifest_config_for_path(
+            Path::new("/repo/server.exto.toml"),
+            r#"
+            buckets = 4
+            extension = "exodat"
+            output_dir = "exo_server_data"
+            compression = "none"
+            include = ["data/**", "levels/**"]
+            exclude = ["**/wip/**"]
+
+            [cache]
+            prefix = "server"
+            bucket_env = "EXTO_CACHE_BUCKET"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(standalone.config.buckets().get(), 4);
+        assert_eq!(standalone.config.extension(), "exodat");
+        assert_eq!(standalone.config.output_dir(), Path::new("exo_server_data"));
+        assert_eq!(standalone.config.compression(), Compression::None);
+        assert!(standalone.filter.is_included("data/items.ron"));
+        assert!(!standalone.filter.is_included("data/wip/test.ron"));
+        assert!(!standalone.filter.is_included("textures/hero.png"));
+        assert_eq!(standalone.cache.prefix.as_deref(), Some("server"));
+        assert_eq!(
+            standalone.cache.aws.bucket.as_deref(),
+            Some("EXTO_CACHE_BUCKET")
+        );
+
+        // Empty standalone file uses defaults.
+        let empty = parse_manifest_config_for_path(Path::new("empty.exto.toml"), "").unwrap();
+        assert_eq!(empty.config.buckets().get(), DEFAULT_BUCKETS);
+        assert_eq!(empty.config.output_dir(), Path::new(DEFAULT_OUTPUT_DIR));
+
+        // Unknown top-level key is rejected in standalone files.
+        assert!(
+            parse_manifest_config_for_path(
+                Path::new("server.exto.toml"),
+                "[package.metadata.bevy_exto_assets]\nbuckets = 4\n",
+            )
+            .is_err()
+        );
+
+        // Cargo.toml paths continue reading `[package.metadata.bevy_exto_assets]`.
+        let cargo = parse_manifest_config_for_path(
+            Path::new("/repo/crates/server/Cargo.toml"),
+            r#"
+            [package]
+            name = "server"
+
+            [package.metadata.bevy_exto_assets]
+            output_dir = "exo_server_data"
+            include = ["data/**"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cargo.config.output_dir(), Path::new("exo_server_data"));
+        assert!(cargo.filter.is_included("data/items.ron"));
+        assert!(!cargo.filter.is_included("textures/hero.png"));
     }
 }

@@ -38,8 +38,16 @@ encryption_key_env = "EXTO_ENCRYPTION_KEY" # Base64-encoded 256-bit key env var 
 # Or load from a file instead (raw 32-byte or Base64-encoded key):
 # encryption_key_file = "secrets/asset.key"
 embed_key = true                           # true | false, default: true
+
+# Optional build-time glob filters (relative `/`-separated paths; `exclude` overrides `include`):
+include = ["**/*.png", "**/*.ogg", "levels/**"]
+exclude = ["**/*.blend", "**/*.blend1", "**/wip/**"]
 ```
 * While zstd technically goes down to -131072 the author of this crate opinionatedly recommends -3 threw 22.
+
+Glob patterns use path-aware matching across all platforms (`*` and `?` match within a single path segment; `**` matches across directories, including root for `**/*.ext`). Omit `include` to include all files by default; set `include = []` to match nothing.
+
+Set `EXTO_MANIFEST` at build time to load config from another file instead of the root `Cargo.toml` (relative paths resolve from the project/workspace root). Files named `Cargo.toml` read `[package.metadata.bevy_exto_assets]` / `[workspace.metadata.bevy_exto_assets]`; other `.toml` files use the same keys directly at top level.
 
 Generate a 256-bit Base64 key with `openssl rand -base64 32`.
 
