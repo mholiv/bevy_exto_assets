@@ -47,6 +47,8 @@ exclude = ["**/*.blend", "**/*.blend1", "**/wip/**"]
 
 Glob patterns use path-aware matching across all platforms (`*` and `?` match within a single path segment; `**` matches across directories, including root for `**/*.ext`). Omit `include` to include all files by default; set `include = []` to match nothing.
 
+Set `EXTO_MANIFEST` at build time to load config from another file instead of the root `Cargo.toml` (relative paths resolve from the project/workspace root). Files named `Cargo.toml` read `[package.metadata.bevy_exto_assets]` / `[workspace.metadata.bevy_exto_assets]`; other `.toml` files use the same keys directly at top level.
+
 Generate a 256-bit Base64 key with `openssl rand -base64 32`.
 
 > **Note on encryption**: By default (`embed_key = true`), the key is compiled into the game binary so `ExtoAssetPlugin::default()` can decrypt buckets automatically at runtime. This protects asset archives against casual inspection and tampering, not a reverse engineer with access to the executable. Set `embed_key = false` to omit the key from the binary and supply it at runtime via `ExtoAssetPlugin::with_encryption_key`. This may or may not be more secure depending on how you do it. ¯\\_ (ツ)_/¯

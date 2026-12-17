@@ -1,6 +1,7 @@
 //! Build script that reads `[package.metadata.bevy_exto_assets]` (or
-//! `[workspace.metadata.bevy_exto_assets]`), packs changed asset buckets incrementally, and writes
-//! the resolved settings as compile-time constants into `OUT_DIR`.
+//! `[workspace.metadata.bevy_exto_assets]`, or an override file via `EXTO_MANIFEST`), packs
+//! changed asset buckets incrementally, and writes the resolved settings as compile-time constants
+//! into `OUT_DIR`.
 
 use std::{
     env, fs, io,
@@ -51,7 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("cargo::rerun-if-env-changed=BEVY_ASSET_ROOT");
+    println!("cargo::rerun-if-env-changed=EXTO_MANIFEST");
     let asset_root_env = env::var_os("BEVY_ASSET_ROOT");
+    let manifest_env = env::var_os("EXTO_MANIFEST");
 
     let profile_dir = manifest::find_profile_dir(&out_dir).ok_or_else(|| {
         io::Error::other(format!(
@@ -60,24 +63,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
     })?;
 
-    let project_root = manifest::find_project_root(&profile_dir, asset_root_env.as_deref())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "bevy_exto_assets could not locate project Cargo.toml from Cargo output directory {}; \
-                     when using an external CARGO_TARGET_DIR, set BEVY_ASSET_ROOT to the absolute project root \
-                     (or configure `[env] BEVY_ASSET_ROOT = {{ value = \"\", relative = true }}` in .cargo/config.toml)",
-                    profile_dir.display()
-                ),
-            )
-        })?;
-
-    let manifest_path = project_root.join("Cargo.toml");
+    let discovered_root = manifest::find_project_root(&profile_dir, asset_root_env.as_deref());
+    let (project_root, manifest_path) = manifest::resolve_manifest_path(
+        &profile_dir,
+        discovered_root.as_deref(),
+        manifest_env.as_deref(),
+    )?;
     println!("cargo::rerun-if-changed={}", manifest_path.display());
 
-    let contents = fs::read_to_string(&manifest_path)?;
-    let manifest_cfg = manifest::parse_manifest_config(&contents)?;
+    let contents = fs::read_to_string(&manifest_path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("failed to read manifest {}: {err}", manifest_path.display()),
+        )
+    })?;
+    let manifest_cfg = manifest::parse_manifest_config_for_path(&manifest_path, &contents)?;
 
     let config = match manifest_cfg.encryption_key {
         Some(source) => {
