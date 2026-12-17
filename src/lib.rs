@@ -42,7 +42,8 @@ impl Default for ExtoConfig {
 
 impl ExtoConfig {
     /// Returns the configuration baked at build time from `[package.metadata.bevy_exto_assets]`
-    /// (or `[workspace.metadata.bevy_exto_assets]`), falling back to crate defaults.
+    /// (or `[workspace.metadata.bevy_exto_assets]`, or `EXTO_MANIFEST`), falling back to crate
+    /// defaults.
     ///
     /// When encryption is enabled with `embed_key = false`, [`Self::encryption`] is
     /// [`Encryption::None`] until a runtime key is attached via [`Self::with_encryption`] or

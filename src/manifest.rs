@@ -242,6 +242,57 @@ pub fn find_project_root(profile_dir: &Path, asset_root: Option<&OsStr>) -> Opti
         })
 }
 
+/// Resolves `(project_root, manifest_path)` from the discovered project root and an optional
+/// `EXTO_MANIFEST` override.
+///
+/// Relative `EXTO_MANIFEST` paths resolve against `project_root`. Absolute `EXTO_MANIFEST` paths
+/// also work when no `project_root` was discovered, falling back to the manifest's parent
+/// directory.
+pub fn resolve_manifest_path(
+    profile_dir: &Path,
+    project_root: Option<&Path>,
+    manifest_env: Option<&OsStr>,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let missing_root = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "bevy_exto_assets could not locate project Cargo.toml from Cargo output directory {}; \
+                 when using an external CARGO_TARGET_DIR, set BEVY_ASSET_ROOT to the absolute project root \
+                 (or configure `[env] BEVY_ASSET_ROOT = {{ value = \"\", relative = true }}` in .cargo/config.toml)",
+                profile_dir.display()
+            ),
+        )
+    };
+
+    let Some(raw) = manifest_env.filter(|raw| !raw.is_empty()) else {
+        let root = project_root.ok_or_else(missing_root)?.to_path_buf();
+        let manifest = root.join("Cargo.toml");
+        return Ok((root, manifest));
+    };
+
+    let override_path = PathBuf::from(raw);
+    if override_path.is_absolute() {
+        let root = project_root
+            .map(Path::to_path_buf)
+            .or_else(|| override_path.parent().map(Path::to_path_buf))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "EXTO_MANIFEST path {} has no parent directory",
+                        override_path.display()
+                    ),
+                )
+            })?;
+        Ok((root, override_path))
+    } else {
+        let root = project_root.ok_or_else(missing_root)?.to_path_buf();
+        let manifest = root.join(override_path);
+        Ok((root, manifest))
+    }
+}
+
 /// Loads a 256-bit encryption key from an environment variable lookup or key file.
 ///
 /// Key files may contain either 32 raw bytes or a whitespace-trimmed Base64-encoded 256-bit key.
@@ -395,6 +446,38 @@ pub fn resolve_assets_dir(project_root: &Path, asset_root_env: Option<&OsStr>) -
     }
 }
 
+/// Parses `bevy_exto_assets` configuration from `toml_source` based on `manifest_path`.
+///
+/// Files named `Cargo.toml` are parsed via [`parse_manifest_config`]. Any other file path is
+/// parsed as a standalone TOML file whose top-level keys match the metadata table directly.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidData`] or [`io::ErrorKind::InvalidInput`] on invalid TOML or
+/// invalid configuration values.
+pub fn parse_manifest_config_for_path(
+    manifest_path: &Path,
+    toml_source: &str,
+) -> io::Result<ManifestConfig> {
+    let is_cargo_manifest = manifest_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
+    if is_cargo_manifest {
+        return parse_manifest_config(toml_source);
+    }
+
+    let doc = Document::parse(toml_source).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to parse {}: {err}", manifest_path.display()),
+        )
+    })?;
+
+    let fields = parse_section_fields(doc.as_table())?;
+    build_manifest_config(fields)
+}
+
 /// Parses `bevy_exto_assets` metadata from a `Cargo.toml` string.
 ///
 /// Looks up `[package.metadata.bevy_exto_assets]` or `[workspace.metadata.bevy_exto_assets]`,
@@ -429,7 +512,10 @@ pub fn parse_manifest_config(toml_source: &str) -> io::Result<ManifestConfig> {
     };
 
     let fields = section.map_or_else(|| Ok(RawManifestFields::default()), parse_section_fields)?;
+    build_manifest_config(fields)
+}
 
+fn build_manifest_config(fields: RawManifestFields<'_>) -> io::Result<ManifestConfig> {
     let compression = resolve_compression(fields.compression_mode, fields.compression_level)?;
     let encryption_key =
         resolve_encryption_key_source(fields.encryption_enabled, fields.key_sources)?;
@@ -1708,5 +1794,131 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_manifest_path_handles_default_relative_and_absolute_overrides() {
+        let profile = Path::new("/repo/target/debug");
+        let repo = Path::new("/repo");
+
+        // Unset or empty EXTO_MANIFEST falls back to `<project_root>/Cargo.toml`.
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), None).unwrap(),
+            (PathBuf::from("/repo"), PathBuf::from("/repo/Cargo.toml"))
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), Some(OsStr::new(""))).unwrap(),
+            (PathBuf::from("/repo"), PathBuf::from("/repo/Cargo.toml"))
+        );
+
+        // Relative EXTO_MANIFEST resolves against project_root while preserving project_root.
+        assert_eq!(
+            resolve_manifest_path(
+                profile,
+                Some(repo),
+                Some(OsStr::new("crates/server/Cargo.toml"))
+            )
+            .unwrap(),
+            (
+                PathBuf::from("/repo"),
+                PathBuf::from("/repo/crates/server/Cargo.toml")
+            )
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), Some(OsStr::new("server.exto.toml")))
+                .unwrap(),
+            (
+                PathBuf::from("/repo"),
+                PathBuf::from("/repo/server.exto.toml")
+            )
+        );
+
+        // Absolute EXTO_MANIFEST preserves discovered project_root, or falls back to its parent.
+        let abs = Path::new("/other/server.exto.toml");
+        assert_eq!(
+            resolve_manifest_path(profile, Some(repo), Some(abs.as_os_str())).unwrap(),
+            (PathBuf::from("/repo"), abs.to_path_buf())
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, None, Some(abs.as_os_str())).unwrap(),
+            (PathBuf::from("/other"), abs.to_path_buf())
+        );
+
+        // Missing project_root fails when EXTO_MANIFEST is unset or relative.
+        assert_eq!(
+            resolve_manifest_path(profile, None, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            resolve_manifest_path(profile, None, Some(OsStr::new("server.exto.toml")))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn parse_manifest_config_for_path_supports_standalone_and_cargo_manifests() {
+        let standalone = parse_manifest_config_for_path(
+            Path::new("/repo/server.exto.toml"),
+            r#"
+            buckets = 4
+            extension = "exodat"
+            output_dir = "exo_server_data"
+            compression = "none"
+            include = ["data/**", "levels/**"]
+            exclude = ["**/wip/**"]
+
+            [cache]
+            prefix = "server"
+            bucket_env = "EXTO_CACHE_BUCKET"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(standalone.config.buckets().get(), 4);
+        assert_eq!(standalone.config.extension(), "exodat");
+        assert_eq!(standalone.config.output_dir(), Path::new("exo_server_data"));
+        assert_eq!(standalone.config.compression(), Compression::None);
+        assert!(standalone.filter.is_included("data/items.ron"));
+        assert!(!standalone.filter.is_included("data/wip/test.ron"));
+        assert!(!standalone.filter.is_included("textures/hero.png"));
+        assert_eq!(standalone.cache.prefix.as_deref(), Some("server"));
+        assert_eq!(
+            standalone.cache.aws.bucket.as_deref(),
+            Some("EXTO_CACHE_BUCKET")
+        );
+
+        // Empty standalone file uses defaults.
+        let empty = parse_manifest_config_for_path(Path::new("empty.exto.toml"), "").unwrap();
+        assert_eq!(empty.config.buckets().get(), DEFAULT_BUCKETS);
+        assert_eq!(empty.config.output_dir(), Path::new(DEFAULT_OUTPUT_DIR));
+
+        // Unknown top-level key is rejected in standalone files.
+        assert!(
+            parse_manifest_config_for_path(
+                Path::new("server.exto.toml"),
+                "[package.metadata.bevy_exto_assets]\nbuckets = 4\n",
+            )
+            .is_err()
+        );
+
+        // Cargo.toml paths continue reading `[package.metadata.bevy_exto_assets]`.
+        let cargo = parse_manifest_config_for_path(
+            Path::new("/repo/crates/server/Cargo.toml"),
+            r#"
+            [package]
+            name = "server"
+
+            [package.metadata.bevy_exto_assets]
+            output_dir = "exo_server_data"
+            include = ["data/**"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cargo.config.output_dir(), Path::new("exo_server_data"));
+        assert!(cargo.filter.is_included("data/items.ron"));
+        assert!(!cargo.filter.is_included("textures/hero.png"));
     }
 }
