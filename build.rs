@@ -129,9 +129,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         profile_dir.join(config.output_dir())
     };
 
-    let (files, dirs) = pack::collect_assets_filtered(&assets_dir, |path| {
-        manifest_cfg.filter.is_included(path)
-    })?;
+    let (files, dirs) =
+        pack::collect_assets_filtered(&assets_dir, |path| manifest_cfg.filter.is_included(path))?;
     for dir in &dirs {
         println!("cargo::rerun-if-changed={}", dir.display());
     }
