@@ -902,7 +902,13 @@ mod tests {
 
     #[test]
     fn resolve_backend_auto_detects_from_env_and_precedence() {
-        let root = Path::new("/workspace/game");
+        let (root, abs_cache) = if cfg!(windows) {
+            (Path::new(r"C:\workspace\game"), r"D:\var\cache\exto")
+        } else {
+            (Path::new("/workspace/game"), "/var/cache/exto")
+        };
+        assert!(root.is_absolute());
+        assert!(Path::new(abs_cache).is_absolute());
         let default_cfg = CacheManifestConfig::default();
 
         // Neither env var set -> disabled silently (no warnings even with ambient AWS creds).
@@ -931,7 +937,7 @@ mod tests {
         // LocalFs: relative -> joined to project_root, absolute -> kept; blank AWS_BUCKET falls through.
         for (raw, expected) in [
             (".exto-cache", root.join(".exto-cache")),
-            ("/var/cache/exto", PathBuf::from("/var/cache/exto")),
+            (abs_cache, PathBuf::from(abs_cache)),
         ] {
             let env = HashMap::from([
                 ("AWS_BUCKET", "   "),
