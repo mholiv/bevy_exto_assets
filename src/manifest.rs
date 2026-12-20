@@ -1798,61 +1798,61 @@ mod tests {
 
     #[test]
     fn resolve_manifest_path_handles_default_relative_and_absolute_overrides() {
-        let profile = Path::new("/repo/target/debug");
-        let repo = Path::new("/repo");
+        let (repo, other) = if cfg!(windows) {
+            (Path::new(r"C:\repo"), Path::new(r"D:\other"))
+        } else {
+            (Path::new("/repo"), Path::new("/other"))
+        };
+        let profile = repo.join("target/debug");
+        assert!(repo.is_absolute());
 
         // Unset or empty EXTO_MANIFEST falls back to `<project_root>/Cargo.toml`.
         assert_eq!(
-            resolve_manifest_path(profile, Some(repo), None).unwrap(),
-            (PathBuf::from("/repo"), PathBuf::from("/repo/Cargo.toml"))
+            resolve_manifest_path(&profile, Some(repo), None).unwrap(),
+            (repo.to_path_buf(), repo.join("Cargo.toml"))
         );
         assert_eq!(
-            resolve_manifest_path(profile, Some(repo), Some(OsStr::new(""))).unwrap(),
-            (PathBuf::from("/repo"), PathBuf::from("/repo/Cargo.toml"))
+            resolve_manifest_path(&profile, Some(repo), Some(OsStr::new(""))).unwrap(),
+            (repo.to_path_buf(), repo.join("Cargo.toml"))
         );
 
         // Relative EXTO_MANIFEST resolves against project_root while preserving project_root.
         assert_eq!(
             resolve_manifest_path(
-                profile,
+                &profile,
                 Some(repo),
                 Some(OsStr::new("crates/server/Cargo.toml"))
             )
             .unwrap(),
-            (
-                PathBuf::from("/repo"),
-                PathBuf::from("/repo/crates/server/Cargo.toml")
-            )
+            (repo.to_path_buf(), repo.join("crates/server/Cargo.toml"))
         );
         assert_eq!(
-            resolve_manifest_path(profile, Some(repo), Some(OsStr::new("server.exto.toml")))
+            resolve_manifest_path(&profile, Some(repo), Some(OsStr::new("server.exto.toml")))
                 .unwrap(),
-            (
-                PathBuf::from("/repo"),
-                PathBuf::from("/repo/server.exto.toml")
-            )
+            (repo.to_path_buf(), repo.join("server.exto.toml"))
         );
 
         // Absolute EXTO_MANIFEST preserves discovered project_root, or falls back to its parent.
-        let abs = Path::new("/other/server.exto.toml");
+        let abs = other.join("server.exto.toml");
+        assert!(abs.is_absolute());
         assert_eq!(
-            resolve_manifest_path(profile, Some(repo), Some(abs.as_os_str())).unwrap(),
-            (PathBuf::from("/repo"), abs.to_path_buf())
+            resolve_manifest_path(&profile, Some(repo), Some(abs.as_os_str())).unwrap(),
+            (repo.to_path_buf(), abs.clone())
         );
         assert_eq!(
-            resolve_manifest_path(profile, None, Some(abs.as_os_str())).unwrap(),
-            (PathBuf::from("/other"), abs.to_path_buf())
+            resolve_manifest_path(&profile, None, Some(abs.as_os_str())).unwrap(),
+            (other.to_path_buf(), abs)
         );
 
         // Missing project_root fails when EXTO_MANIFEST is unset or relative.
         assert_eq!(
-            resolve_manifest_path(profile, None, None)
+            resolve_manifest_path(&profile, None, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound
         );
         assert_eq!(
-            resolve_manifest_path(profile, None, Some(OsStr::new("server.exto.toml")))
+            resolve_manifest_path(&profile, None, Some(OsStr::new("server.exto.toml")))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound
